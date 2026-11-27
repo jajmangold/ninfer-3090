@@ -328,6 +328,27 @@ alone runs 65-71). One lane's output is bit-identical. The changes also make a r
 depend less on whether a second lane is running: the two prompts matched their one-lane output for
 the first 42 and 123 of 256 tokens before, 243 and 256 after.
 
+**Ternary decode and verify on dp4a (`NINFER_SM70_T2_DP4A`, on by default in an `sm_70` build).**
+The ternary profile's integer policy sends T = 1..192 to `t2_small_t_i8.cuh`, whose m16n8k32 s8
+`mma` is emulated on Volta: Ternary Bonsai 2.5 27B decoded at 22-23 tok/s, ~15% of the weight
+stream. `t2_small_t_dp4a.cuh` keeps the same activation planes (s8 per 64-k group), parents and
+epilogues and replaces the tile with native `dp4a`: a lane takes a 32-k chunk (8 code bytes of a
+row, the warp reading 256 contiguous bytes), expands its codes once with one `prmt` per four
+against the {0, +1, -2, -1} byte table, and reuses them for every column of the launch (up to 8,
+wider T in 8-column launches); each column's 32 activation bytes are reused for the warp's 4 rows
+(`NINFER_SM70_T2_DP4A_ROWS=1|2|4|8`). The int32 chunk sum is converted by riding on the bit pattern
+of 1.5 x 2^23 (one FADD instead of a quarter-rate I2F) and scaled by row x column group scale in
+FP32. A column's result depends only on K, so a verify round reproduces decode bit for bit
+(decode-path KLD at T = 1 and T = 3 identical). Operator, CMP 100-210, random weights against an
+FP64 oracle (max relative error 1.1e-5), T = 1: 34,816 x 5,120 693 GB/s, 5,120 x 17,408 619,
+12,288 x 5,120 616, vocabulary head 248,320 x 5,120 794 GB/s; T = 2 470-670, T = 4 300-460, T = 8
+130-240 on the large shapes (latency-bound at ~120 registers, 16 warps per SM). Serve, same
+conditions as the ternary prefill above: one stream 23.2 -> 59.1 tok/s (2K context), 22.2 -> 54.7
+(8K), 41.2 at 36.5K; two streams 39.6 -> 68.3 tok/s aggregate. Decode-path KLD against the old
+route (8 chunks of 512, half teacher-forced through decode): mean 5.6e-4, same top-1 98.5%, PPL
+7.9011 -> 7.9060 with the prefill route also on. `NINFER_SM70_T2_DP4A=0` restores the emulated
+kernel.
+
 ### Decode: Qwen3.8-Flash-Next
 
 Same card at 250 W, Flash-Next IQ2_XS (`qwen4exp-iq2xs-mtp-vision.ninfer`), INT8 KV, 8K context,
@@ -760,6 +781,24 @@ weight-sized, so a larger `--prefill-chunk` amortises it), and the GDN chunked r
 prompt through the sequential FP32 recurrence, +3.6-4% prefill at 1k-4k tokens with identical
 greedy output and perplexity 6.00650 vs 6.00980 (an idea from geoffwatts/ninfer-v100, measured
 here).
+
+**Ternary (T2G128) prefill on the same route.** A ternary checkpoint's linears (Ternary Bonsai,
+`T2_G128_FP16`) registered the integer policy too, so on sm_70 every T2 prefill GEMM ran
+`t2_prefill_i8` / the small-T s8 kernel on the emulated m16n8k32 `mma`, and the rotated FFN's
+gate_up (plain `ops::linear`) the same. `detail::cublas_prefill_admits_t2()` admits T2 to the FP16
+route: `dequantise_t2_row_to_fp16` writes code x group scale (+-scale or 0, exact in binary16), and
+`linear`, `linear_add`, `linear_swiglu` (+ plane), the attention pair and the GDN two-parent
+projection take it from `cublas_prefill_min_tokens(policy)` up (129, or 65 under the prefill-phase
+narrow policy with a fit check). The vocabulary heads stay off it (rows > 34,816: their FP16 copy
+alone would be 2.5 GB, and prefill reads them for one token). `NINFER_SM70_T2_PREFILL_CUBLAS=0`
+keeps the old kernels (same-binary A/B). Ternary Bonsai 2.5 27B (Hadamard-rotated Qwen3.8-27B,
+6.70 GiB of weights) on a CMP 100-210 (V100 silicon, 68 SMs, 120 W cap), `ninfer-serve
+--fit-context 1024 --kv-dtype int8 --max-concurrency 2`, cold prompts: 2K 216 -> 626, 8K 213 -> 576,
+36.5K 500 tok/s (chunk 1024; 2048 / 4096: 8K 613 / 632, 36.5K 498 / 508). Prefill-scored
+perplexity (35,598 tokens, ctx 2048 / stride 1024, INT8 KV) 8.542602 -> 8.545279 (+0.031%); greedy
+output identical on one of five prompts and diverging at near-ties on the others. The Bonsai
+shapes' `cublasGemmEx` runs at 58-69 TFLOPS on that card (85-90% of its measured 74 TFLOPS HMMA
+peak), so the rest of prefill is now the non-GEMM work.
 
 **Chunk size and the narrow tail.** `--prefill-chunk` past the default 1,024 is worth 1-4% here
 (Qwen3.8-27B, 2k and 4k prompts, chunks 1,024 / 2,048 / 4,096: 796-802 and 748-774 tok/s). What

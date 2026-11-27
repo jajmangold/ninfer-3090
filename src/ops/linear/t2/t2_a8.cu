@@ -438,6 +438,14 @@ std::int32_t t2_a8_min_tokens() {
     return minimum;
 }
 
+bool t2_a8_small_t_dp4a() {
+#if defined(NINFER_SM70)
+    return sm70_dp4a();
+#else
+    return false;
+#endif
+}
+
 bool t2_a8_admits(LinearPolicy policy) {
     return policy == LinearPolicy::AllowA8Int || policy == LinearPolicy::AllowA8IntDecode ||
            policy == LinearPolicy::AllowPrefillCublas ||
