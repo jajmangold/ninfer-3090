@@ -696,6 +696,9 @@ T2A8PrequantSink t2_a8_prequant_claim(const Tensor& out, std::int32_t k) {
         route(static_cast<std::int32_t>(tokens)) != Route::SmallT) {
         return {};
     }
+    // Verify widths on the tensor-core kernel need the FP16 plane, which only
+    // t2_small_t_hmma_quantize_kernel writes: those keep their quantise launch.
+    if (t2_a8_small_t_hmma(static_cast<std::int32_t>(tokens))) { return {}; }
     const int device = current_device();
     if (device < 0 || g_prequant[device].codes[0] == nullptr) { return {}; }
     const int slot = t_next_slot;
