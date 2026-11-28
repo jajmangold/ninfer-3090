@@ -380,3 +380,7 @@ add_test(NAME ninfer_qwen3_5_tool_schema_oracle_test
   COMMAND ${CMAKE_COMMAND} -E env
     "PYTHONUTF8=1" "NINFER_TOOL_PROBE=$<TARGET_FILE:ninfer_qwen3_5_tool_constraints_test>"
     ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_tool_schema.py")
+
+# Prefill state-split decomposition columns (CPU only; header-only helper).
+ninfer_add_test(ninfer_qwen3_5_state_cuts_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_state_cuts.cpp")

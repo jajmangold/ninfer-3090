@@ -15,6 +15,7 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/round_buffers.h"
 #include "models/qwen3_5/execution/stage_runtime.h"
+#include "models/qwen3_5/execution/state_cuts.h"
 #include "ninfer/ops/lora.h"
 
 #include <array>
@@ -385,9 +386,9 @@ private:
     std::span<const std::uint32_t> prefill_state_split_boundaries_{};
     // The current prefill chunk's checkpoint column, -1 when none (set_prefill_state_split), and
     // every column the GDN layers decompose it at (the checkpoint's and the boundaries', ascending).
-    static constexpr int kMaxStateCuts = 8;
+    // (collect_state_cuts: any number of cuts; a fixed 8 threw on long merged agent prompts.)
     std::int32_t active_state_split_column_ = -1;
-    std::array<std::int32_t, kMaxStateCuts> active_state_cuts_{};
+    std::vector<std::int32_t> active_state_cuts_{};
     std::int32_t active_state_cut_count_ = 0;
     // Calls fn(first, count, from_split, into_split, from_source) for each piece of a T-column chunk
     // between the active state cuts: the first piece reads the source state, a piece ending at the
