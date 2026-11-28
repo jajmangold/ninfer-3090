@@ -538,6 +538,14 @@ def bonsai2_27b_ternary(model, recipe, sources):
     for name in model.parameters:
         if name.startswith("dflash2/") and name.endswith(DFLASH2_Q4_PROJECTIONS):
             recipe.assign(name, format=Q4, method=grouped_absmax)
+    # The vision tower from `--source vision=<the release's mmproj GGUF>` (a checkpoint given to
+    # --model otherwise supplies it).
+    if "vision" in model.components and "vision" in set(sources):
+        from .mmproj_vision import assign_vision
+
+        mmproj = sources["vision"]
+        if isinstance(mmproj, GGUFFile):
+            assign_vision(model, recipe, mmproj)
     encoded, direct = text_sources(gguf)
     for name, source in encoded.items():
         recipe.assign(name, format=T2, method=import_encoded, source=source)
