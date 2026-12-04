@@ -369,6 +369,12 @@ struct MtpDecodeState {
     MtpDecodeState() = default;
     MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& layout,
                    std::uint32_t batch_capacity, std::uint32_t draft_window);
+
+    // The frame viewed for a round that verifies `verify_drafts` drafts (verify_drafts + 1
+    // columns) and proposes `proposal_drafts` for the next round. The frame is allocated at the
+    // widest verification (an n-gram copy round); every view shares its storage.
+    [[nodiscard]] MtpDecodeState verification_view(std::uint32_t verify_drafts,
+                                                   std::uint32_t proposal_drafts) const;
 };
 
 struct DFlashDecodeState {
