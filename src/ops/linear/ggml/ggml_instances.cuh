@@ -88,14 +88,14 @@ bool ggml_mmvq_staged_launch(const std::uint8_t* w, const __nv_bfloat16* x, unsi
 template <QType F>
 void ggml_mmq_launch(const std::uint8_t* w, const std::int8_t* xq, const float* xd,
                      __nv_bfloat16* out, std::int32_t n, std::int32_t k, std::int32_t t,
-                     bool residual, cudaStream_t stream) {
+                     bool residual, float* partial, std::int32_t splits, cudaStream_t stream) {
     if (n % ggml::kMmqRows != 0 || k % ggml::kMmqK != 0) {
         throw std::invalid_argument("ggml mmq: N and K must be multiples of 128");
     }
     if (residual) {
-        ggml::launch_mmq_instance<F, true>(w, xq, xd, out, n, k, t, stream);
+        ggml::launch_mmq_instance<F, true>(w, xq, xd, out, n, k, t, partial, splits, stream);
     } else {
-        ggml::launch_mmq_instance<F, false>(w, xq, xd, out, n, k, t, stream);
+        ggml::launch_mmq_instance<F, false>(w, xq, xd, out, n, k, t, partial, splits, stream);
     }
 }
 
@@ -110,4 +110,4 @@ void ggml_mmq_launch(const std::uint8_t* w, const std::int8_t* xq, const float* 
         std::int32_t, std::int32_t, bool, cudaStream_t);                                        \
     template void ninfer::ops::detail::ggml_mmq_launch<F>(                                      \
         const std::uint8_t*, const std::int8_t*, const float*, __nv_bfloat16*, std::int32_t,    \
-        std::int32_t, std::int32_t, bool, cudaStream_t)
+        std::int32_t, std::int32_t, bool, float*, std::int32_t, cudaStream_t)

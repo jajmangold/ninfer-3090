@@ -70,7 +70,22 @@ bool ggml_q8_hmma_fp32_launch(const std::uint8_t* w, const __nv_bfloat16* x, flo
 template <QType F>
 void ggml_mmq_launch(const std::uint8_t* w, const std::int8_t* xq, const float* xd,
                      __nv_bfloat16* out, std::int32_t n, std::int32_t k, std::int32_t t,
-                     bool residual, cudaStream_t stream);
+                     bool residual, float* partial, std::int32_t splits, cudaStream_t stream);
+// `splits` > 1 divides K over that many CTA slices: `partial` (ggml_mmq_partial_bytes(n, t, splits)
+// device bytes, 16-byte aligned) holds their FP32 tiles and a reduce kernel sums them in slice order.
+// choose_splits: enough k slices to put about 520 CTAs in flight (the 128-row x 64-token tile leaves
+// most SMs idle at small T), at most 3 and never under four k tiles per slice. Tuned with Optuna on
+// IQ4_XS Nanbeige (T = 12..64, V100): beyond three slices the reduce traffic outweighs the occupancy.
+inline std::int32_t ggml_mmq_choose_splits(std::int32_t n, std::int32_t k, std::int32_t t) {
+    const std::int32_t ctas  = (n / 128) * ((t + 63) / 64);
+    const std::int32_t tiles = k / 128;
+    std::int32_t splits      = (520 + ctas - 1) / ctas;
+    splits                   = splits > tiles / 4 ? tiles / 4 : splits;
+    return splits < 1 ? 1 : (splits > 3 ? 3 : splits);
+}
+inline std::size_t ggml_mmq_partial_bytes(std::int32_t n, std::int32_t t, std::int32_t splits) {
+    return splits > 1 ? static_cast<std::size_t>(splits) * static_cast<std::size_t>(n) * static_cast<std::size_t>(t) * sizeof(float) : 0;
+}
 
 // The Q8_1 cast of a BF16 [K,T] activation: xq int8 [T][K] (row t at xq + t k) and one FP32 scale
 // per 32 values, xd [T][K / 32]. k % 32 == 0.

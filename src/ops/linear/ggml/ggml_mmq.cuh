@@ -71,7 +71,7 @@ template <QType F, bool Residual>
 __global__ void __launch_bounds__(kMmqThreads, 2)
     ggml_mmq_kernel(const std::uint8_t* __restrict__ w, const std::int8_t* __restrict__ xq,
                     const float* __restrict__ xd, __nv_bfloat16* __restrict__ out, int n, int k,
-                    int t_count) {
+                    int t_count, float* __restrict__ partial) {
     using Fmt              = Format<F>;
     constexpr int kScales  = mmq_scales_per_row<F>();
     constexpr int kSubTile = kMmqK / kSubValues;
@@ -109,7 +109,12 @@ __global__ void __launch_bounds__(kMmqThreads, 2)
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[mt][nt][e] = 0.0F;
 
-    for (int kt = 0; kt < k / kMmqK; ++kt) {
+    // Split-K (blockIdx.z of gridDim.z slices): this CTA sums k tiles [kt_begin, kt_end) and, when
+    // partial != nullptr, stores its FP32 tile for ggml_mmq_reduce_kernel instead of the BF16 result.
+    const int kt_total = k / kMmqK;
+    const int kt_begin = static_cast<int>(static_cast<long long>(kt_total) * blockIdx.z / gridDim.z);
+    const int kt_end   = static_cast<int>(static_cast<long long>(kt_total) * (blockIdx.z + 1) / gridDim.z);
+    for (int kt = kt_begin; kt < kt_end; ++kt) {
         // Weight tile: 128 rows x 4 sub-blocks, two per thread; four threads share a row.
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
@@ -339,6 +344,13 @@ __global__ void __launch_bounds__(kMmqThreads, 2)
         const int r8  = (item % (kMmqRows / 8)) * 8;
         if (t0 + tok >= t_count) continue;
         const float* src = c_s + tok * kMmqOutStride + r8;
+        if (partial != nullptr) {
+            auto* pdst = reinterpret_cast<float4*>(
+                partial + (static_cast<std::size_t>(blockIdx.z) * t_count + t0 + tok) * n + n0 + r8);
+            pdst[0] = make_float4(src[0], src[1], src[2], src[3]);
+            pdst[1] = make_float4(src[4], src[5], src[6], src[7]);
+            continue;
+        }
         auto* dst = reinterpret_cast<uint4*>(out + static_cast<std::size_t>(t0 + tok) * n + n0 + r8);
         float y[8];
 #pragma unroll
@@ -361,9 +373,44 @@ __global__ void __launch_bounds__(kMmqThreads, 2)
     }
 }
 
+// Sums the `splits` FP32 slices of [t][n] in slice order (fixed, so the result is deterministic) and
+// stores BF16, adding the existing output when Residual. Eight columns per thread; n % 8 == 0.
+template <bool Residual>
+__global__ void ggml_mmq_reduce_kernel(const float* __restrict__ partial, __nv_bfloat16* __restrict__ out,
+                                       std::size_t elements, int splits) {
+    const std::size_t i = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
+    if (i >= elements) return;
+    float y[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) y[e] = 0.0F;
+    for (int z = 0; z < splits; ++z) {
+        const auto* src = reinterpret_cast<const float4*>(partial + static_cast<std::size_t>(z) * elements + i);
+        const float4 a = src[0], b = src[1];
+        y[0] += a.x; y[1] += a.y; y[2] += a.z; y[3] += a.w;
+        y[4] += b.x; y[5] += b.y; y[6] += b.z; y[7] += b.w;
+    }
+    auto* dst = reinterpret_cast<uint4*>(out + i);
+    if constexpr (Residual) {
+        const uint4 old = *dst;
+        const auto* h   = reinterpret_cast<const __nv_bfloat162*>(&old);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float2 f = __bfloat1622float2(h[e]);
+            y[2 * e] += f.x;
+            y[2 * e + 1] += f.y;
+        }
+    }
+    uint4 packed;
+    auto* p = reinterpret_cast<__nv_bfloat162*>(&packed);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) p[e] = __floats2bfloat162_rn(y[2 * e], y[2 * e + 1]);
+    *dst = packed;
+}
+
 template <QType F, bool Residual>
 void launch_mmq_instance(const std::uint8_t* w, const std::int8_t* xq, const float* xd,
-                         __nv_bfloat16* out, int n, int k, int t, cudaStream_t stream) {
+                         __nv_bfloat16* out, int n, int k, int t, float* partial, int splits,
+                         cudaStream_t stream) {
     constexpr std::size_t kShared = mmq_shared_bytes<F>();
     static_assert(kShared <= kMaxDynamicSharedBytes, "exceeds the target's per-block shared memory");
     const bool configured = cuda_device_value_once([] {
@@ -380,8 +427,16 @@ void launch_mmq_instance(const std::uint8_t* w, const std::int8_t* xq, const flo
     });
     (void)configured;
     const dim3 grid(static_cast<unsigned>(n / kMmqRows),
-                    static_cast<unsigned>((t + kMmqTokens - 1) / kMmqTokens));
-    ggml_mmq_kernel<F, Residual><<<grid, kMmqThreads, kShared, stream>>>(w, xq, xd, out, n, k, t);
+                    static_cast<unsigned>((t + kMmqTokens - 1) / kMmqTokens),
+                    static_cast<unsigned>(splits));
+    ggml_mmq_kernel<F, Residual><<<grid, kMmqThreads, kShared, stream>>>(w, xq, xd, out, n, k, t,
+                                                                         splits > 1 ? partial : nullptr);
+    if (splits > 1) {
+        const std::size_t elements = static_cast<std::size_t>(n) * t;
+        const auto threads         = static_cast<unsigned>(128);
+        const auto blocks          = static_cast<unsigned>((elements / 8 + threads - 1) / threads);
+        ggml_mmq_reduce_kernel<Residual><<<blocks, threads, 0, stream>>>(partial, out, elements, splits);
+    }
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) {
         throw std::runtime_error(std::string("ggml mmq: launch: ") + cudaGetErrorString(error));

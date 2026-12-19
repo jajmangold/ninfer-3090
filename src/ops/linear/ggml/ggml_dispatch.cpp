@@ -104,11 +104,12 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
 #endif
     }
 #if defined(NINFER_SM70)
+    constexpr std::int32_t chunk_max = kGgmlChunkedMaxTokens;
     // Widths 9..kGgmlChunkedMaxTokens of any other format run as chunks of the decode GEMV: one weight
-    // read per chunk of kGgmlDecodeMaxTokens columns, every column bit-for-bit what T = 1 computes. Up to
-    // three chunks this is about twice as fast as the dp4a MMQ route below (IQ4_XS, 4.17B: T = 12 87 -> 38 ms,
-    // T = 16 88 -> 44 ms, T = 24 88 -> 64 ms); at four chunks the two routes cost the same.
-    if (F != QType::GGML_Q8_0 && !decode_mma && t > kGgmlDecodeMaxTokens && t <= kGgmlChunkedMaxTokens) {
+    // read per chunk of kGgmlDecodeMaxTokens columns, every column bit-for-bit what T = 1 computes. Two
+    // chunks (T <= 16) beat the dp4a MMQ route below (IQ4_XS, 4.17B: T = 12 87 -> 38 ms, T = 16 88 -> 44 ms);
+    // from T = 17 the split-K MMQ is faster (Optuna: chunks at T = 24 cost 64 ms, MMQ 57 ms).
+    if (F != QType::GGML_Q8_0 && !decode_mma && t > kGgmlDecodeMaxTokens && t <= chunk_max) {
         for (std::int32_t first = 0; first < t; first += kGgmlDecodeMaxTokens) {
             const std::int32_t width = std::min(kGgmlDecodeMaxTokens, t - first);
             ggml_mmvq_launch<F>(codes, xb + static_cast<std::size_t>(first) * w.k,
@@ -147,7 +148,19 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
     auto scope         = workspace->scope();
     const auto scratch = allocate_q81(*workspace, w.k, t);
     ggml_quantize_q8_1_launch(xb, w.k, t, scratch.codes, scratch.scales, stream);
-    ggml_mmq_launch<F>(codes, scratch.codes, scratch.scales, ob, w.n, w.k, t, residual, stream);
+    // Split K when the grid would leave most SMs idle; the FP32 partial slices come from the same
+    // workspace (no room: the unsplit kernel).
+    std::int32_t splits = ggml_mmq_choose_splits(w.n, w.k, t);
+    float* partial      = nullptr;
+    if (splits > 1) {
+        const std::size_t bytes = ggml_mmq_partial_bytes(w.n, t, splits);
+        if (workspace->capacity() - workspace->used() >= bytes + 256) {
+            partial = static_cast<float*>(workspace->alloc_bytes(bytes, 256).data);
+        } else {
+            splits = 1;
+        }
+    }
+    ggml_mmq_launch<F>(codes, scratch.codes, scratch.scales, ob, w.n, w.k, t, residual, partial, splits, stream);
 }
 
 } // namespace
