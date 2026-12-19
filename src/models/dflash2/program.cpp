@@ -426,6 +426,32 @@ void Program::submit_draft(std::int32_t n_drafts, const ops::DraftPick* pick, bo
     ops::dflash2_select(ids, scores, gsel, predecessor_, successor_, c.final_logit_softcap, sampled ? *pick : ops::DraftPick{},
                         sampled ? static_cast<const double*>(draws_.data) : nullptr, static_cast<std::int32_t*>(tokens_.data),
                         return_probs ? static_cast<float*>(probs_.data) : nullptr, stream_);
+    // Analysis dump (NINFER_DFLASH2_DUMP=file, eager drafts only): this round's per-column candidates and selector input,
+    // so the offline tools can replay the selector for other branch shapes. Record: position, n_drafts, anchor,
+    // ids I32 [16, n], scores F32 [16, n], g F32 [256, n], tokens I32 [n + 1].
+    if (!captured_context_limit) {
+        static std::FILE* dump = [] {
+            const char* path = std::getenv("NINFER_DFLASH2_DUMP");
+            return path != nullptr ? std::fopen(path, "ab") : nullptr;
+        }();
+        if (dump != nullptr) {
+            cuda(cudaStreamSynchronize(stream_), "dump sync");
+            const std::size_t nc = std::size_t(n_drafts);
+            std::vector<std::int32_t> hid(16 * nc), htok(nc + 1);
+            std::vector<float> hsc(16 * nc), hg(std::size_t(ops::kDFlash2Rank) * nc);
+            cuda(cudaMemcpy(hid.data(), ids.data, hid.size() * 4, cudaMemcpyDeviceToHost), "dump ids");
+            cuda(cudaMemcpy(hsc.data(), scores.data, hsc.size() * 4, cudaMemcpyDeviceToHost), "dump scores");
+            cuda(cudaMemcpy(hg.data(), gsel.data, hg.size() * 4, cudaMemcpyDeviceToHost), "dump g");
+            cuda(cudaMemcpy(htok.data(), tokens_.data, htok.size() * 4, cudaMemcpyDeviceToHost), "dump tokens");
+            const std::int32_t head[3] = {static_cast<std::int32_t>(state_.position), n_drafts, htok[0]};
+            std::fwrite(head, 4, 3, dump);
+            std::fwrite(hid.data(), 4, hid.size(), dump);
+            std::fwrite(hsc.data(), 4, hsc.size(), dump);
+            std::fwrite(hg.data(), 4, hg.size(), dump);
+            std::fwrite(htok.data(), 4, htok.size(), dump);
+            std::fflush(dump);
+        }
+    }
 }
 
 // The byte runs of a ring that hold positions [max(first, position - capacity), position): a snapshot copies those.
