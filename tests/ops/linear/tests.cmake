@@ -80,6 +80,9 @@ ninfer_add_op_test(ninfer_linear_ggml_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml.cpp"
   LIBRARIES ninfer_ops)
 
+# Host-only MMQ split-K heuristic checks (--mmq-splits exits before any CUDA call).
+ninfer_add_test_variant(ninfer_linear_ggml_mmq_splits_test ninfer_linear_ggml_test --mmq-splits)
+
 # A4G64 activations and the W4A4 Q4 GEMM (ninfer/ops/q4_a4_linear.h). The host test checks the
 # reference quantiser, packer and exact product the GPU test uses as its oracle; it needs no GPU.
 ninfer_add_op_test(ninfer_a4_g64_reference_test

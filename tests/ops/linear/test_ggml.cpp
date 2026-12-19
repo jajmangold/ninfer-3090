@@ -33,9 +33,14 @@
 // Q6_K, Q5_K and Q4_K at both registered pair shapes, each output against the same FP64 oracle and bit for
 // bit against linear() on its own weight; and its admission.
 //
-// Usage: ninfer_linear_ggml_test [--time] [--format NAME] [--shape N K]
+// The wide route's split-K heuristic (ggml_launch.h: ggml_mmq_choose_splits and
+// ggml_mmq_partial_bytes) is checked on the host - exact cases, range, caps, monotonicity and the
+// partial-buffer size - in both --mmq-splits mode (no GPU) and the default run below.
+//
+// Usage: ninfer_linear_ggml_test [--time] [--format NAME] [--shape N K] [--mmq-splits]
 //   --time: per-problem timing of the decode route against the tensor-core route (time_problem);
 //   no checks.
+//   --mmq-splits: the host-only split-K checks; exits before any CUDA call.
 
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
@@ -798,6 +803,121 @@ int pair_admission() {
     return failures;
 }
 
+// --- MMQ split-K heuristic, host only ----------------------------------------------------------
+// ggml_launch.h: tok = t<=32 ? 32 : 64; ctas = (n/128)*ceil(t/tok); tiles = k/128;
+// want = sms*13/2 (integer); splits = ceil(want/ctas), capped at tiles/4, clamped to [1,3].
+// Valid domain here: n>=128 (else ctas=0), k a multiple of 128, t>=1, sms>=1.
+int mmq_splits() {
+    using ops::detail::ggml_mmq_choose_splits;
+    using ops::detail::ggml_mmq_partial_bytes;
+    int failures = 0;
+    const auto check = [&](bool ok, const char* what, std::int32_t n, std::int32_t k, std::int32_t t,
+                           std::int32_t sms) {
+        if (!ok) {
+            std::cerr << "mmq_splits " << what << ": n=" << n << " k=" << k << " t=" << t << " sms=" << sms
+                      << " got " << ggml_mmq_choose_splits(n, k, t, sms) << '\n';
+            ++failures;
+        }
+    };
+    // Exact values, hand-derived from the formula above (sms=82: want=533; sms=80 on sm_70: want=520).
+    struct Case { std::int32_t n, k, t, sms, want; };
+    for (const auto& c : std::initializer_list<Case>{
+             // ctas=(10240/128)*ceil(300/64)=80*5=400; ceil(533/400)=2 (tiles/4=15)
+             {10240, 6144, 300, 82, 2},
+             // ctas=80*1=80; ceil(533/80)=7 -> capped to tiles/4=20/4=5 -> clamped to 3
+             {10240, 2560, 64, 82, 3},
+             // ctas=1*1=1; ceil(533/1) -> cap 5 -> clamp 3
+             {128, 2560, 9, 82, 3},
+             // ctas=80*64=5120 >= want=533 -> ceil=1: CTAs already fill the SMs
+             {10240, 2560, 4096, 82, 1},
+             // ctas=(1280/128)*ceil(64/64)=10; ceil(520/10)=52 -> cap tiles/4=16/4=4 -> clamp 3
+             {1280, 2048, 64, 80, 3},
+             // ctas=10*ceil(4096/64)=640 >= 520 -> 1
+             {1280, 2048, 4096, 80, 1},
+             // Small K: tiles=512/128=4, tiles/4=1 caps every request to 1 (4 k-tiles per slice).
+             {128, 512, 9, 82, 1},
+             // tiles=256/128=2, tiles/4=0 -> clamped up to 1.
+             {128, 256, 9, 82, 1},
+             // Boundary: sms=1, want=6; ctas=(768/128)*1=6 >= 6 -> 1; ctas=5 (n=640) -> ceil(6/5)=2.
+             {768, 2048, 32, 1, 1},
+             {640, 2048, 32, 1, 2},
+             // tok seam: t=32 and t=33..64 both give one 32/64-wide tile column.
+             {640, 2048, 33, 1, 2},
+             {640, 2048, 65, 1, 1}, // ctas=5*2=10 >= 6
+         }) {
+        const std::int32_t got = ggml_mmq_choose_splits(c.n, c.k, c.t, c.sms);
+        if (got != c.want) {
+            std::cerr << "mmq_splits exact n=" << c.n << " k=" << c.k << " t=" << c.t << " sms=" << c.sms
+                      << ": got " << got << " want " << c.want << '\n';
+            ++failures;
+        }
+    }
+    // Sweep: range, caps, splits==1 once ctas>=want, and the properties the code guarantees:
+    // non-decreasing in sms (want grows), non-increasing in n and in t (ctas grows; t's tok
+    // step at 32->64 preserves this). No monotonicity in k beyond the tiles/4 cap.
+    for (std::int32_t sms : {1, 2, 7, 80, 82, 128, 264}) {
+        for (std::int32_t n = 128; n <= 12288; n += 128) {
+            for (std::int32_t k : {256, 512, 2048, 2560, 6144}) {
+                std::int32_t prev_t = 4; // above any in-range value
+                for (std::int32_t t = 1; t <= 4096; t = t < 64 ? t + 1 : t * 3 / 2 + 1) {
+                    const std::int32_t s = ggml_mmq_choose_splits(n, k, t, sms);
+                    check(1 <= s && s <= 3, "range [1,3]", n, k, t, sms);
+                    const std::int32_t tiles = k / 128;
+                    if (tiles / 4 >= 1) check(s <= tiles / 4, "tiles/4 cap", n, k, t, sms);
+                    if (s > 1) check(tiles / s >= 4, ">=4 k-tiles per slice", n, k, t, sms);
+                    const std::int32_t tok     = t <= 32 ? 32 : 64;
+                    const std::int32_t ctas    = (n / 128) * ((t + tok - 1) / tok);
+                    const std::int32_t want    = sms * 13 / 2;
+                    if (ctas >= want) check(s == 1, "splits==1 when ctas>=want", n, k, t, sms);
+                    check(s <= prev_t, "non-increasing in t", n, k, t, sms);
+                    prev_t = s;
+                }
+            }
+        }
+    }
+    // Monotonicity in sms and n directly (fixed other arguments).
+    for (std::int32_t t : {1, 9, 32, 33, 64, 65, 300, 4096}) {
+        for (std::int32_t k : {256, 2048, 6144}) {
+            std::int32_t prev = 0;
+            for (std::int32_t sms = 1; sms <= 300; ++sms) {
+                const std::int32_t s = ggml_mmq_choose_splits(2560, k, t, sms);
+                check(s >= prev, "non-decreasing in sms", 2560, k, t, sms);
+                prev = s;
+            }
+            prev = 4;
+            for (std::int32_t n = 128; n <= 12288; n += 128) {
+                const std::int32_t s = ggml_mmq_choose_splits(n, k, t, 82);
+                check(s <= prev, "non-increasing in n", n, k, t, 82);
+                check(1 <= s && s <= 3, "range [1,3] (n sweep)", n, k, t, 82);
+                prev = s;
+            }
+        }
+    }
+    // Partial buffer: 0 for splits<=1, else splits*n*t*sizeof(float).
+    for (std::int32_t splits : {-1, 0, 1, 2, 3}) {
+        for (std::int32_t n : {128, 2560, 10240}) {
+            for (std::int32_t t : {1, 9, 64, 300}) {
+                const std::size_t want = splits > 1 ? static_cast<std::size_t>(splits) *
+                                                          static_cast<std::size_t>(n) *
+                                                          static_cast<std::size_t>(t) * sizeof(float)
+                                                    : 0;
+                if (ggml_mmq_partial_bytes(n, t, splits) != want) {
+                    std::cerr << "mmq_splits partial_bytes n=" << n << " t=" << t << " splits=" << splits
+                              << ": got " << ggml_mmq_partial_bytes(n, t, splits) << " want " << want << '\n';
+                    ++failures;
+                }
+            }
+        }
+    }
+    // Chosen splits and the buffer agree: zero iff splits==1 (on the valid domain above).
+    for (std::int32_t t : {1, 9, 64, 300, 4096}) {
+        const std::int32_t s = ggml_mmq_choose_splits(2560, 2560, t, 82);
+        check((ggml_mmq_partial_bytes(2560, t, s) == 0) == (s == 1), "partial zero iff splits==1", 2560, 2560, t, 82);
+    }
+    if (failures == 0) std::cout << "mmq_splits: range/caps/monotonicity/exact/partial-bytes OK\n";
+    return failures;
+}
+
 // --time: the decode route (AllowA8, dp4a) against the int8 tensor-core route (AllowA8GgmlDecodeMma)
 // on one registered problem at T = 1, 2, 4 and 8, for --ggml-decode-mma's per-shape on/off timing.
 // The weight is copied until the copies exceed the L2 cache several times over and the launches
@@ -876,6 +996,10 @@ QType parse_format(std::string_view name) {
 } // namespace
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--mmq-splits") return mmq_splits() == 0 ? 0 : 1;
+    }
+    if (mmq_splits() != 0) return 1; // host checks first: they run even without a GPU
     if (ninfer::test::cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
