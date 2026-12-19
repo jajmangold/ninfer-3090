@@ -8,6 +8,7 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -102,6 +103,20 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
         }
 #endif
     }
+#if defined(NINFER_SM70)
+    // Widths 9..kGgmlChunkedMaxTokens of any other format run as chunks of the decode GEMV: one weight
+    // read per chunk of kGgmlDecodeMaxTokens columns, every column bit-for-bit what T = 1 computes. Up to
+    // three chunks this is about twice as fast as the dp4a MMQ route below (IQ4_XS, 4.17B: T = 12 87 -> 38 ms,
+    // T = 16 88 -> 44 ms, T = 24 88 -> 64 ms); at four chunks the two routes cost the same.
+    if (F != QType::GGML_Q8_0 && !decode_mma && t > kGgmlDecodeMaxTokens && t <= kGgmlChunkedMaxTokens) {
+        for (std::int32_t first = 0; first < t; first += kGgmlDecodeMaxTokens) {
+            const std::int32_t width = std::min(kGgmlDecodeMaxTokens, t - first);
+            ggml_mmvq_launch<F>(codes, xb + static_cast<std::size_t>(first) * w.k,
+                                ob + static_cast<std::size_t>(first) * w.n, w.n, w.k, width, residual, stream);
+        }
+        return;
+    }
+#endif
     if (t <= kGgmlDecodeMaxTokens) {
         if (decode_mma) {
             // The ring stages each row's chunks from the 16-byte unit holding their first byte, so the

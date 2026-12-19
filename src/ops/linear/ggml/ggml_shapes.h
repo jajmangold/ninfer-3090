@@ -223,6 +223,9 @@ static_assert(ggml_every_registered_k_is_compiled(),
 // The decode route covers 1 <= T <= this; wider calls take the int8 MMA route.
 inline constexpr std::int32_t kGgmlDecodeMaxTokens = 8;
 
+// Calls of 9..this columns take the decode GEMV in chunks of kGgmlDecodeMaxTokens (sm_70).
+inline constexpr std::int32_t kGgmlChunkedMaxTokens = 24;
+
 // The widest call of the sm_70 tensor-core route of the Q8_0 linears and pairs (ggml_q8_hmma.cuh),
 // which computes every column as the one-column decode does.
 inline constexpr std::int32_t kGgmlQ8HmmaMaxTokens = 16;
