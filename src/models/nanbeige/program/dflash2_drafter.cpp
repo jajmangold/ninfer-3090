@@ -64,7 +64,8 @@ std::size_t DFlash2Drafter::device_bytes(const dflash2::Config& release,
 
 DFlash2Drafter::DFlash2Drafter(const dflash2::Release& release, const TextConfig& config,
                                std::int32_t token_domain, Forward& forward, const Model& model,
-                               cudaStream_t stream, bool use_cuda_graph, std::uint32_t slot)
+                               cudaStream_t stream, bool use_cuda_graph, std::uint32_t slot,
+                               const DFlash2Drafter* share_weights)
     : forward_(forward),
       slot_(slot),
       model_(model),
@@ -105,7 +106,8 @@ DFlash2Drafter::DFlash2Drafter(const dflash2::Release& release, const TextConfig
     };
     program_ = std::make_unique<dflash2::Program>(release, target_of(config, token_domain),
                                                   std::move(hooks), kExtendChunk, stream,
-                                                  kv_fp16_env(), DeviceSpan{}, use_cuda_graph);
+                                                  kv_fp16_env(), DeviceSpan{}, use_cuda_graph,
+                                                  share_weights != nullptr ? &share_weights->program() : nullptr);
 }
 
 DFlash2Drafter::~DFlash2Drafter() = default;

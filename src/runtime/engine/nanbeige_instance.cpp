@@ -122,7 +122,8 @@ ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceConte
         for (std::uint32_t lane = 0; lane < n_lanes; ++lane) {
             instance->drafters.push_back(std::make_unique<models::nanbeige::DFlash2Drafter>(
                 *draft_release, mc, static_cast<std::int32_t>(mc.vocab_size), *instance->forward,
-                *instance->model, device.stream, options.use_cuda_graph, lane));
+                *instance->model, device.stream, options.use_cuda_graph, lane,
+                lane == 0 || std::getenv("NINFER_DFLASH2_NO_SHARED_WEIGHTS") != nullptr ? nullptr : instance->drafters.front().get()));
             instance->program->set_drafter(instance->drafters.back().get(), lane);
         }
     }

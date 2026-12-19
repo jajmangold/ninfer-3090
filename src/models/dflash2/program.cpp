@@ -91,7 +91,7 @@ DeviceArena drafter_workspace(const Config& config, const Target& target, std::i
 } // namespace
 
 Program::Program(const Release& release, const Target& target, TargetHooks hooks, std::int32_t max_chunk, cudaStream_t stream,
-                 bool kv_fp16, DeviceSpan workspace, bool allow_draft_graph)
+                 bool kv_fp16, DeviceSpan workspace, bool allow_draft_graph, const Program* share_weights)
     : config_(release.config()), target_(target), hooks_(std::move(hooks)), max_chunk_(max_chunk), stream_(stream),
       workspace_(drafter_workspace(release.config(), target, max_chunk, workspace)),
       draft_graph_enabled_(allow_draft_graph && stream != nullptr && enabled("NINFER_DFLASH2_GRAPH")) {
@@ -103,67 +103,77 @@ Program::Program(const Release& release, const Target& target, TargetHooks hooks
     const std::int32_t h = i32(c.hidden_size), kv = i32(std::size_t(c.kv_heads) * c.head_dim), v = i32(target_.vocab_size);
     const std::int32_t b = i32(c.block_size), window = i32(c.sliding_window);
 
-    // The weights. BF16 matrices go through a staging buffer into their 8-bit forms; vectors widen to FP32.
-    std::size_t staging_bytes = 0;
-    for (const char* name : {"fc.weight", "layers.0.mlp.gate_proj.weight", "layers.0.self_attn.q_proj.weight"}) {
-        staging_bytes = std::max(staging_bytes, release.words(name).size() * 2);
-    }
-    DeviceBuffer staging(staging_bytes);
-    const auto q8 = [&](const std::string& name) {
-        const auto& shape = release.shape(name);
-        const std::int32_t rows = i32(shape[0]), cols = i32(shape[1]);
-        const auto words        = release.words(name);
-        cuda(cudaMemcpyAsync(staging.p, words.data(), words.size() * 2, cudaMemcpyHostToDevice, stream_), "matrix upload");
-        const std::size_t values = padded(std::size_t(rows) * cols);
-        weight_memory_.emplace_back(values + std::size_t(rows) * (cols / 32) * 2);
-        auto* base = static_cast<std::byte*>(weight_memory_.back().p);
-        ops::quantize_q8_g32(Tensor(staging.p, DType::BF16, {cols, rows}), reinterpret_cast<std::int8_t*>(base), base + values, stream_);
-        cuda(cudaStreamSynchronize(stream_), "matrix encode"); // the staging buffer is reused
-        return ops::DenseMatrix{base, QType::Q8_G32_FP16, rows, cols, base + values};
-    };
-    const auto fp32 = [&](const std::string& name, std::initializer_list<std::int32_t> ne) {
-        const auto words = release.words(name);
-        std::vector<float> values(words.size());
-        for (std::size_t i = 0; i < words.size(); ++i) {
-            const std::uint32_t bits = std::uint32_t(words[i]) << 16;
-            std::memcpy(&values[i], &bits, 4);
+    if (share_weights != nullptr) {
+        if (share_weights->config_.layers != c.layers || share_weights->config_.hidden_size != c.hidden_size) {
+            throw std::invalid_argument("dflash2: share_weights is built from another release");
         }
-        weight_memory_.emplace_back(values.size() * 4);
-        cuda(cudaMemcpy(weight_memory_.back().p, values.data(), values.size() * 4, cudaMemcpyHostToDevice), "vector upload");
-        return Tensor(weight_memory_.back().p, DType::FP32, ne);
-    };
-    const auto bf16 = [&](const std::string& name, std::initializer_list<std::int32_t> ne) {
-        const auto words = release.words(name);
-        weight_memory_.emplace_back(words.size() * 2);
-        cuda(cudaMemcpy(weight_memory_.back().p, words.data(), words.size() * 2, cudaMemcpyHostToDevice), "codebook upload");
-        return Tensor(weight_memory_.back().p, DType::BF16, ne);
-    };
-    fc_          = q8("fc.weight");
-    hidden_norm_ = fp32("hidden_norm.weight", {h});
-    output_norm_ = fp32("norm.weight", {h});
-    selector_    = q8("candidate_selector.hidden_projection.weight");
-    predecessor_ = bf16("candidate_selector.predecessor_codebook", {ops::kDFlash2Rank, v});
-    successor_   = bf16("candidate_selector.successor_codebook", {ops::kDFlash2Rank, v});
-    const std::int32_t d = i32(c.head_dim);
-    for (std::uint32_t i = 0; i < c.layers; ++i) {
-        const std::string p = "layers." + std::to_string(i) + ".";
-        Layer l;
-        l.q              = q8(p + "self_attn.q_proj.weight");
-        l.k              = q8(p + "self_attn.k_proj.weight");
-        l.v              = q8(p + "self_attn.v_proj.weight");
-        l.output         = q8(p + "self_attn.o_proj.weight");
-        l.gate           = q8(p + "mlp.gate_proj.weight");
-        l.up             = q8(p + "mlp.up_proj.weight");
-        l.down           = q8(p + "mlp.down_proj.weight");
-        l.attention_conv = q8(p + "attention_conv.kernel_projection.weight");
-        l.mlp_conv       = q8(p + "mlp_conv.kernel_projection.weight");
-        l.input_norm     = fp32(p + "input_layernorm.weight", {h});
-        l.post_norm      = fp32(p + "post_attention_layernorm.weight", {h});
-        l.q_norm         = fp32(p + "self_attn.q_norm.weight", {d});
-        l.k_norm         = fp32(p + "self_attn.k_norm.weight", {d});
-        l.attention_base = fp32(p + "attention_conv.base_kernel", {h, 4});
-        l.mlp_base       = fp32(p + "mlp_conv.base_kernel", {h, 4});
-        layers_.push_back(std::move(l));
+        weight_memory_ = share_weights->weight_memory_;
+        fc_ = share_weights->fc_; hidden_norm_ = share_weights->hidden_norm_; output_norm_ = share_weights->output_norm_;
+        selector_ = share_weights->selector_; predecessor_ = share_weights->predecessor_; successor_ = share_weights->successor_;
+        layers_ = share_weights->layers_; // the rings are carved below
+    } else {
+    // The weights. BF16 matrices go through a staging buffer into their 8-bit forms; vectors widen to FP32.
+        std::size_t staging_bytes = 0;
+        for (const char* name : {"fc.weight", "layers.0.mlp.gate_proj.weight", "layers.0.self_attn.q_proj.weight"}) {
+            staging_bytes = std::max(staging_bytes, release.words(name).size() * 2);
+        }
+        DeviceBuffer staging(staging_bytes);
+        const auto q8 = [&](const std::string& name) {
+            const auto& shape = release.shape(name);
+            const std::int32_t rows = i32(shape[0]), cols = i32(shape[1]);
+            const auto words        = release.words(name);
+            cuda(cudaMemcpyAsync(staging.p, words.data(), words.size() * 2, cudaMemcpyHostToDevice, stream_), "matrix upload");
+            const std::size_t values = padded(std::size_t(rows) * cols);
+            weight_memory_->emplace_back(values + std::size_t(rows) * (cols / 32) * 2);
+            auto* base = static_cast<std::byte*>(weight_memory_->back().p);
+            ops::quantize_q8_g32(Tensor(staging.p, DType::BF16, {cols, rows}), reinterpret_cast<std::int8_t*>(base), base + values, stream_);
+            cuda(cudaStreamSynchronize(stream_), "matrix encode"); // the staging buffer is reused
+            return ops::DenseMatrix{base, QType::Q8_G32_FP16, rows, cols, base + values};
+        };
+        const auto fp32 = [&](const std::string& name, std::initializer_list<std::int32_t> ne) {
+            const auto words = release.words(name);
+            std::vector<float> values(words.size());
+            for (std::size_t i = 0; i < words.size(); ++i) {
+                const std::uint32_t bits = std::uint32_t(words[i]) << 16;
+                std::memcpy(&values[i], &bits, 4);
+            }
+            weight_memory_->emplace_back(values.size() * 4);
+            cuda(cudaMemcpy(weight_memory_->back().p, values.data(), values.size() * 4, cudaMemcpyHostToDevice), "vector upload");
+            return Tensor(weight_memory_->back().p, DType::FP32, ne);
+        };
+        const auto bf16 = [&](const std::string& name, std::initializer_list<std::int32_t> ne) {
+            const auto words = release.words(name);
+            weight_memory_->emplace_back(words.size() * 2);
+            cuda(cudaMemcpy(weight_memory_->back().p, words.data(), words.size() * 2, cudaMemcpyHostToDevice), "codebook upload");
+            return Tensor(weight_memory_->back().p, DType::BF16, ne);
+        };
+        fc_          = q8("fc.weight");
+        hidden_norm_ = fp32("hidden_norm.weight", {h});
+        output_norm_ = fp32("norm.weight", {h});
+        selector_    = q8("candidate_selector.hidden_projection.weight");
+        predecessor_ = bf16("candidate_selector.predecessor_codebook", {ops::kDFlash2Rank, v});
+        successor_   = bf16("candidate_selector.successor_codebook", {ops::kDFlash2Rank, v});
+        const std::int32_t d = i32(c.head_dim);
+        for (std::uint32_t i = 0; i < c.layers; ++i) {
+            const std::string p = "layers." + std::to_string(i) + ".";
+            Layer l;
+            l.q              = q8(p + "self_attn.q_proj.weight");
+            l.k              = q8(p + "self_attn.k_proj.weight");
+            l.v              = q8(p + "self_attn.v_proj.weight");
+            l.output         = q8(p + "self_attn.o_proj.weight");
+            l.gate           = q8(p + "mlp.gate_proj.weight");
+            l.up             = q8(p + "mlp.up_proj.weight");
+            l.down           = q8(p + "mlp.down_proj.weight");
+            l.attention_conv = q8(p + "attention_conv.kernel_projection.weight");
+            l.mlp_conv       = q8(p + "mlp_conv.kernel_projection.weight");
+            l.input_norm     = fp32(p + "input_layernorm.weight", {h});
+            l.post_norm      = fp32(p + "post_attention_layernorm.weight", {h});
+            l.q_norm         = fp32(p + "self_attn.q_norm.weight", {d});
+            l.k_norm         = fp32(p + "self_attn.k_norm.weight", {d});
+            l.attention_base = fp32(p + "attention_conv.base_kernel", {h, 4});
+            l.mlp_base       = fp32(p + "mlp_conv.base_kernel", {h, 4});
+            layers_.push_back(std::move(l));
+        }
     }
 
     // State: each layer's rings (its last `window` positions), the masks, the round's tokens and probabilities.

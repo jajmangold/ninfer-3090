@@ -32,7 +32,8 @@ public:
     // taps must already be configured (ForwardOptions.drafter_tap_visits = the release's).
     DFlash2Drafter(const dflash2::Release& release, const TextConfig& config,
                    std::int32_t token_domain, Forward& forward, const Model& model,
-                   cudaStream_t stream, bool use_cuda_graph, std::uint32_t slot = 0);
+                   cudaStream_t stream, bool use_cuda_graph, std::uint32_t slot = 0,
+                   const DFlash2Drafter* share_weights = nullptr); // share_weights: another lane's drafter whose device weights this one reuses
     ~DFlash2Drafter();
 
     DFlash2Drafter(const DFlash2Drafter&)            = delete;
@@ -46,6 +47,7 @@ public:
                                                   std::int32_t token_domain);
 
     // The most drafts one round proposes (block_size - 1).
+    [[nodiscard]] const dflash2::Program& program() const noexcept { return *program_; }
     [[nodiscard]] std::int32_t max_drafts() const noexcept { return program_->max_drafts(); }
     [[nodiscard]] std::int32_t window() const noexcept { return window_; }
 

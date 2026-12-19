@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <memory>
 #include <vector>
 
 namespace ninfer::models::dflash2 {
@@ -51,7 +52,10 @@ public:
     // the most positions one extend() takes (at most the sliding window). kv_fp16: FP16 context rings. workspace:
     // borrowed scratch of workspace_bytes() (empty: the Program allocates its own).
     Program(const Release& release, const Target& target, TargetHooks hooks, std::int32_t max_chunk, cudaStream_t stream,
-            bool kv_fp16 = false, DeviceSpan workspace = {}, bool allow_draft_graph = false);
+            bool kv_fp16 = false, DeviceSpan workspace = {}, bool allow_draft_graph = false,
+            const Program* share_weights = nullptr);
+    // share_weights: another Program built from the same release; this one reuses its device weights (kept alive by
+    // shared ownership) instead of uploading and re-encoding its own, and allocates only its state and workspace.
     [[nodiscard]] static std::size_t workspace_bytes(const Config& config, const Target& target, std::int32_t max_chunk);
     // Every device byte the constructor allocates (its weights, state and, without a borrowed one, its workspace) at
     // its peak (with the staging buffer it re-encodes matrices through), rounded up per allocation.
@@ -113,7 +117,7 @@ private:
     TargetHooks hooks_;
     std::int32_t max_chunk_;
     cudaStream_t stream_;
-    std::vector<DeviceBuffer> weight_memory_; // one per device weight
+    std::shared_ptr<std::vector<DeviceBuffer>> weight_memory_ = std::make_shared<std::vector<DeviceBuffer>>(); // one per device weight; shared between Programs of one release
     DeviceBuffer state_memory_;
     DeviceArena workspace_;
     std::vector<Layer> layers_;
