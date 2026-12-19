@@ -56,6 +56,16 @@ void ggml_mmvq_pair_launch(QType first, QType second, const std::uint8_t* w1, co
 // ggml_q8_hmma_min_tokens(k) <= t <= kGgmlQ8HmmaMaxTokens, N is a multiple of 16 (any N for fp32)
 // and w and x are 16-byte aligned. Needs no workspace.
 std::int32_t ggml_q8_hmma_min_tokens(std::int32_t k);
+// The sm_70 tensor-core route of the IQ4_XS linears (ggml_iq4_hmma.cuh), K = 3072: bit-exact with the
+// decode GEMV at kGgmlIq4HmmaMinTokens <= t <= kGgmlIq4HmmaMaxTokens, N a multiple of 16, 16-byte aligned weight.
+bool ggml_iq4_hmma_covers(std::int32_t n, std::int32_t k, std::int32_t t);
+// K = 6144 / 10752 at t = 9..16: the activation cast runs once into `stage` (ggml_iq4_hmma_gx_stage_bytes(k),
+// 16-byte aligned), the tensor-core kernel reads it from global memory.
+std::size_t ggml_iq4_hmma_gx_stage_bytes(std::int32_t k);
+bool ggml_iq4_hmma_gx_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out, std::int32_t n,
+                             std::int32_t k, std::int32_t t, bool residual, unsigned char* stage, cudaStream_t stream);
+bool ggml_iq4_hmma_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out, std::int32_t n,
+                          std::int32_t k, std::int32_t t, bool residual, cudaStream_t stream);
 bool ggml_q8_hmma_covers(std::int32_t k);
 bool ggml_q8_hmma_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out, std::int32_t n,
                          std::int32_t k, std::int32_t t, bool residual, cudaStream_t stream);

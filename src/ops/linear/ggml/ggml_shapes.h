@@ -224,6 +224,9 @@ static_assert(ggml_every_registered_k_is_compiled(),
 inline constexpr std::int32_t kGgmlDecodeMaxTokens = 8;
 
 // Calls of 9..this columns take the decode GEMV in chunks of kGgmlDecodeMaxTokens (sm_70).
+// Widths of the IQ4_XS tensor-core route (ggml_iq4_hmma.cuh). Below the minimum the dp4a GEMV is as fast.
+inline constexpr std::int32_t kGgmlIq4HmmaMinTokens = 8;
+inline constexpr std::int32_t kGgmlIq4HmmaMaxTokens = 16;
 inline constexpr std::int32_t kGgmlChunkedMaxTokens = 12;
 
 // The widest call of the sm_70 tensor-core route of the Q8_0 linears and pairs (ggml_q8_hmma.cuh),

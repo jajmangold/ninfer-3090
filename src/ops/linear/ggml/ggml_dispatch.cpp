@@ -116,6 +116,18 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
 #endif
     }
 #if defined(NINFER_SM70)
+    if constexpr (F == QType::GGML_IQ4_XS) {
+        // Tensor-core route, the decode GEMV's bits (ggml_iq4_hmma.cuh); other shapes fall through.
+        if (!decode_mma && ggml_iq4_hmma_launch(codes, xb, ob, w.n, w.k, t, residual, stream)) { return; }
+        if (!decode_mma && t > kGgmlDecodeMaxTokens && workspace != nullptr) {
+            const std::size_t need = ggml_iq4_hmma_gx_stage_bytes(w.k);
+            if (need > 0 && workspace->capacity() - workspace->used() >= need + 256) {
+                auto scope  = workspace->scope();
+                auto* stage = static_cast<unsigned char*>(workspace->alloc_bytes(need, 256).data);
+                if (ggml_iq4_hmma_gx_launch(codes, xb, ob, w.n, w.k, t, residual, stage, stream)) { return; }
+            }
+        }
+    }
     constexpr std::int32_t chunk_max = kGgmlChunkedMaxTokens;
     // Widths 9..kGgmlChunkedMaxTokens of any other format run as chunks of the decode GEMV: one weight
     // read per chunk of kGgmlDecodeMaxTokens columns, every column bit-for-bit what T = 1 computes. Two
@@ -213,7 +225,9 @@ std::size_t ggml_linear_workspace_capacity_bytes(QType format, std::int32_t n, s
     WorkspaceLayoutBuilder layout;
     (void)allocate_q81(layout, k, max_tokens);
     // The sm_70 tensor-core route's staging when it is on (the widest call needs the most).
-    return std::max(layout.peak_bytes(1), sm70_tensor_core_workspace_bytes(n, k, max_tokens));
+    std::size_t bytes = std::max(layout.peak_bytes(1), sm70_tensor_core_workspace_bytes(n, k, max_tokens));
+    if (format == QType::GGML_IQ4_XS) { bytes = std::max(bytes, ggml_iq4_hmma_gx_stage_bytes(k) + 512); }
+    return bytes;
 }
 
 void ggml_linear_dispatch(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool decode_mma,
