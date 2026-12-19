@@ -3,6 +3,8 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/gated_delta_net/replay.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/gated_delta_net/recurrent.cu"
   "${CMAKE_CURRENT_LIST_DIR}/gated_delta_net/state_convert.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/gated_delta_product/gated_delta_product.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/gated_delta_product/gated_delta_product_replay.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/gated_delta_net/chunked/prepare.cu"
   "${CMAKE_CURRENT_LIST_DIR}/gated_delta_net/chunked/recurrence.cu"
   "${CMAKE_CURRENT_LIST_DIR}/kimi_delta_attention/kimi_delta_attention.cpp"

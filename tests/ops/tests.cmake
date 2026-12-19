@@ -75,6 +75,55 @@ ninfer_add_op_test(ninfer_cooperative_kernels_env_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cooperative_kernels_env.cpp"
   LIBRARIES ninfer_core)
 
+# Host-only: the GatedDeltaProduct FP64 oracle (NemoChonk GDP: Dk=128, Dv=64, three
+# Householder updates per token) against hand-computed goldens, split-continuity and
+# degenerate-input identities, plus the checked-in flash-linear-attention vectors.
+ninfer_add_op_test(ninfer_gated_delta_product_test NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_product.cpp")
+
+# GDP batch update (decode width) through the public op against per-row FP64
+# oracle references: mixed slot selectors, FP32/FP16 pooled states, normalized
+# and raw q/k, untouched-slot and guard checks, plus a validation rejection.
+ninfer_add_op_test(ninfer_gated_delta_product_batch_update_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_product_batch_update.cpp"
+  LIBRARIES ninfer_ops)
+
+# GDP record-vs-direct equivalence: bit-identical live outputs, untouched
+# pooled states, and bit-exact staged records (T in {1,2,7,16}, dense and
+# masked rows, FP32/FP16 states), plus a width validation rejection.
+ninfer_add_op_test(ninfer_gated_delta_product_replay_record_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_product_replay_record.cpp"
+  LIBRARIES ninfer_ops)
+
+# GDP replay-fold equivalence: fold-from-records reproduces the direct path's
+# final state per layer (full/partial commits, in-place rows, zero-commit
+# no-op, untouched slots), plus plan validation rejections.
+ninfer_add_op_test(ninfer_gated_delta_product_replay_fold_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_product_replay_fold.cpp"
+  LIBRARIES ninfer_ops)
+
+# GDP long-T prefill: direct kernel vs FP64 oracle across T in
+# {1,2,4,8,15,16,17,64,256}, a NemoChonk-width case, and kernel-vs-kernel
+# split-continuity at T=2048.
+ninfer_add_op_test(ninfer_gated_delta_product_prefill_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_product_prefill.cpp"
+  LIBRARIES ninfer_ops)
+
+# FP8 blockwise (E4M3 + UE8M0, block 32) quantize/dequantize for the NemoChonk
+# BLOCK scheme: format goldens pinned on V100, kernel-vs-reference bit-exact
+# codes/scales, curated exact products, reserved-scale NaN, error bounds and
+# validation rejections.
+ninfer_add_op_test(ninfer_fp8_blockwise_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fp8_blockwise.cpp"
+  LIBRARIES ninfer_ops)
+
+# Top-K MoE router (NemoChonk scheme): bit-exact ids/order vs the
+# torch-cross-checked host reference, weights within expf tolerance,
+# padding rows, NaN/inf/tie adversarial inputs, validation rejections.
+ninfer_add_op_test(ninfer_moe_topk_route_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_topk_route.cpp"
+  LIBRARIES ninfer_ops)
+
 # Host-only: the GatedDeltaNet head map in the FP64 oracle. The tiled map (value head h reads key
 # head h % Hqk, Qwen3.8-Flash-Next) on 16 q/k heads equals, bit for bit, the blocked map on q/k
 # tiled to one head per value head.

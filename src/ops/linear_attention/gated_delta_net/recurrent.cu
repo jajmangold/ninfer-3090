@@ -257,6 +257,310 @@ void launch_recurrent_inout(const Tensor& q, const Tensor& k, const Tensor& v, c
     }
 }
 
+template <bool NormalizeQK, class StateT, GdnHeadMap Map>
+void launch_gdp_recurrent_direct_typed(const Tensor& q, const Tensor& k, const Tensor& v,
+                                       const Tensor& g, const Tensor& beta, float scale,
+                                       const Tensor& state_read, Tensor& state_write, Tensor& out,
+                                       std::int32_t dv_dim, std::int32_t num_householder,
+                                       cudaStream_t stream) {
+    const auto heads = head_map<Map>::of(q.ne[1], v.ne[1]);
+    const dim3 grid(static_cast<unsigned>(v.ne[1]), 1,
+                    static_cast<unsigned>(dv_dim / kBlockDv));
+    const dim3 block(kWarpSize, kNumWarps, 1);
+    const GdpDirectAccess<StateT, Map> access{
+        static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
+        static_cast<const __nv_bfloat16*>(v.data), static_cast<const float*>(g.data),
+        static_cast<const float*>(beta.data),      static_cast<const StateT*>(state_read.data),
+        static_cast<StateT*>(state_write.data),   static_cast<__nv_bfloat16*>(out.data),
+        heads,                                    q.ne[2],
+        dv_dim,                                   num_householder,
+        scale,
+    };
+    recurrent_gdp_direct_kernel<NormalizeQK, StateT, Map><<<grid, block, 0, stream>>>(access);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool NormalizeQK>
+void launch_gdp_recurrent_fixed(const Tensor& q, const Tensor& k, const Tensor& v,
+                                const Tensor& g, const Tensor& beta, float scale,
+                                const Tensor& state_read, Tensor& state_write, Tensor& out,
+                                std::int32_t dv_dim, std::int32_t num_householder,
+                                cudaStream_t stream, GdnHeadMap map) {
+    if (state_read.dtype != state_write.dtype) {
+        throw std::invalid_argument("GDP recurrent: state read/write dtypes differ");
+    }
+    if (map == GdnHeadMap::Tiled) {
+        if constexpr (NormalizeQK) {
+            if (state_read.dtype == DType::FP32) {
+                launch_gdp_recurrent_direct_typed<true, float, GdnHeadMap::Tiled>(
+                    q, k, v, g, beta, scale, state_read, state_write, out, dv_dim,
+                    num_householder, stream);
+                return;
+            }
+        }
+        throw std::invalid_argument(
+            "GDP recurrent: the tiled head map needs normalized q/k and an FP32 state");
+    }
+    if (state_read.dtype == DType::FP16) {
+        launch_gdp_recurrent_direct_typed<NormalizeQK, __half, GdnHeadMap::Blocked>(
+            q, k, v, g, beta, scale, state_read, state_write, out, dv_dim, num_householder,
+            stream);
+    } else {
+        launch_gdp_recurrent_direct_typed<NormalizeQK, float, GdnHeadMap::Blocked>(
+            q, k, v, g, beta, scale, state_read, state_write, out, dv_dim, num_householder,
+            stream);
+    }
+}
+
+void launch_gdp_recurrent(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
+                          const Tensor& beta, float scale, bool normalize_qk,
+                          const Tensor& ssm_state_in, Tensor& ssm_state_out, Tensor& out,
+                          cudaStream_t stream, GdnHeadMap map) {
+    if (q.ne[2] <= 0 || k.ne[2] % q.ne[2] != 0) {
+        throw std::invalid_argument("GDP recurrent: k columns must fan out over q columns");
+    }
+    const auto dv_dim          = static_cast<std::int32_t>(v.ne[0]);
+    const auto num_householder = static_cast<std::int32_t>(k.ne[2] / q.ne[2]);
+    if (dv_dim <= 0 || dv_dim > kStateDim || dv_dim % kBlockDv != 0 || num_householder <= 0) {
+        throw std::invalid_argument("GDP recurrent: invalid Dv or householder count");
+    }
+    if (normalize_qk) {
+        launch_gdp_recurrent_fixed<true>(q, k, v, g, beta, scale, ssm_state_in, ssm_state_out,
+                                         out, dv_dim, num_householder, stream, map);
+    } else {
+        launch_gdp_recurrent_fixed<false>(q, k, v, g, beta, scale, ssm_state_in, ssm_state_out,
+                                          out, dv_dim, num_householder, stream, map);
+    }
+}
+
+template <bool NormalizeInputs, class StateT, GdnHeadMap Map>
+void launch_gdp_batch_update_typed(const Tensor& q, const Tensor& k, const Tensor& v,
+                                    const Tensor& g, const Tensor& beta, float scale,
+                                    Tensor& ssm_states, const Tensor& source_state_slots,
+                                    const Tensor& destination_state_slots, Tensor& out,
+                                    std::int32_t dv_dim, std::int32_t num_householder,
+                                    cudaStream_t stream) {
+    const auto heads = head_map<Map>::of(q.ne[1], v.ne[1]);
+    const dim3 grid(static_cast<unsigned>(v.ne[1]), static_cast<unsigned>(q.ne[3]),
+                    static_cast<unsigned>(dv_dim / kBlockDv));
+    const dim3 block(kWarpSize, kNumWarps, 1);
+    const std::int64_t state_slot_stride =
+        static_cast<std::int64_t>(dv_dim) * kStateDim * ssm_states.ne[2];
+    const GdpBatchUpdateAccess<StateT, Map> access{
+        static_cast<const __nv_bfloat16*>(q.data),
+        static_cast<const __nv_bfloat16*>(k.data),
+        static_cast<const __nv_bfloat16*>(v.data),
+        static_cast<const float*>(g.data),
+        static_cast<const float*>(beta.data),
+        static_cast<const StateT*>(ssm_states.data),
+        static_cast<StateT*>(ssm_states.data),
+        static_cast<const std::int32_t*>(source_state_slots.data),
+        static_cast<const std::int32_t*>(destination_state_slots.data),
+        static_cast<__nv_bfloat16*>(out.data),
+        heads,
+        state_slot_stride,
+        dv_dim,
+        num_householder,
+        scale,
+    };
+    recurrent_gdp_batch_update_kernel<NormalizeInputs, StateT, Map><<<grid, block, 0, stream>>>(
+        access);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool NormalizeInputs>
+void launch_gdp_batch_update_fixed(const Tensor& q, const Tensor& k, const Tensor& v,
+                                   const Tensor& g, const Tensor& beta, float scale,
+                                   Tensor& ssm_states, const Tensor& source_state_slots,
+                                   const Tensor& destination_state_slots, Tensor& out,
+                                   std::int32_t dv_dim, std::int32_t num_householder,
+                                   cudaStream_t stream, GdnHeadMap map) {
+    if (map == GdnHeadMap::Tiled) {
+        if constexpr (NormalizeInputs) {
+            if (ssm_states.dtype == DType::FP32) {
+                launch_gdp_batch_update_typed<true, float, GdnHeadMap::Tiled>(
+                    q, k, v, g, beta, scale, ssm_states, source_state_slots,
+                    destination_state_slots, out, dv_dim, num_householder, stream);
+                return;
+            }
+        }
+        throw std::invalid_argument(
+            "GDP batch update: the tiled head map needs normalized q/k and an FP32 state");
+    }
+    if (ssm_states.dtype == DType::FP16) {
+        launch_gdp_batch_update_typed<NormalizeInputs, __half, GdnHeadMap::Blocked>(
+            q, k, v, g, beta, scale, ssm_states, source_state_slots, destination_state_slots, out,
+            dv_dim, num_householder, stream);
+    } else {
+        launch_gdp_batch_update_typed<NormalizeInputs, float, GdnHeadMap::Blocked>(
+            q, k, v, g, beta, scale, ssm_states, source_state_slots, destination_state_slots, out,
+            dv_dim, num_householder, stream);
+    }
+}
+
+void launch_gdp_batch_update(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
+                             const Tensor& beta, float scale, bool normalize_qk,
+                             Tensor& ssm_states, const Tensor& source_state_slots,
+                             const Tensor& destination_state_slots, Tensor& out,
+                             cudaStream_t stream, GdnHeadMap map) {
+    if (q.ne[2] != 1 || k.ne[2] <= 0) {
+        throw std::invalid_argument("GDP batch update: requires T=1 with k fanned out over nh");
+    }
+    const auto dv_dim          = static_cast<std::int32_t>(v.ne[0]);
+    const auto num_householder = static_cast<std::int32_t>(k.ne[2]);
+    if (dv_dim <= 0 || dv_dim > kStateDim || dv_dim % kBlockDv != 0 || num_householder <= 0) {
+        throw std::invalid_argument("GDP batch update: invalid Dv or householder count");
+    }
+    if (normalize_qk) {
+        launch_gdp_batch_update_fixed<true>(q, k, v, g, beta, scale, ssm_states, source_state_slots,
+                                            destination_state_slots, out, dv_dim, num_householder,
+                                            stream, map);
+    } else {
+        launch_gdp_batch_update_fixed<false>(q, k, v, g, beta, scale, ssm_states,
+                                             source_state_slots, destination_state_slots, out,
+                                             dv_dim, num_householder, stream, map);
+    }
+}
+
+template <bool Masked, class StateT, GdnHeadMap Map>
+void launch_gdp_record_typed(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
+                             const Tensor& beta, float scale, const Tensor& ssm_states,
+                             const Tensor& valid_columns, const Tensor& initial_state_slots,
+                             Tensor& key_record, Tensor& value_record, Tensor& g_record,
+                             Tensor& beta_record, Tensor& out, std::int32_t dv_dim,
+                             std::int32_t num_householder, std::int32_t width,
+                             cudaStream_t stream) {
+    const auto heads = head_map<Map>::of(q.ne[1], v.ne[1]);
+    const dim3 grid(static_cast<unsigned>(v.ne[1]), static_cast<unsigned>(q.ne[3]),
+                    static_cast<unsigned>(dv_dim / kBlockDv));
+    const dim3 block(kWarpSize, kNumWarps, 1);
+    const GdpRecordAccess<Masked, StateT, Map> access{
+        static_cast<const __nv_bfloat16*>(q.data),
+        static_cast<const __nv_bfloat16*>(k.data),
+        static_cast<const __nv_bfloat16*>(v.data),
+        static_cast<const float*>(g.data),
+        static_cast<const float*>(beta.data),
+        static_cast<const StateT*>(ssm_states.data),
+        Masked ? static_cast<const std::int32_t*>(valid_columns.data) : nullptr,
+        static_cast<const std::int32_t*>(initial_state_slots.data),
+        static_cast<__nv_bfloat16*>(key_record.data),
+        static_cast<__nv_bfloat16*>(value_record.data),
+        static_cast<float*>(g_record.data),
+        static_cast<float*>(beta_record.data),
+        static_cast<__nv_bfloat16*>(out.data),
+        heads,
+        width,
+        dv_dim,
+        num_householder,
+        scale,
+    };
+    recurrent_gdp_record_kernel<Masked, StateT, Map><<<grid, block, 0, stream>>>(access);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class StateT, GdnHeadMap Map>
+void launch_gdp_record_fixed(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
+                             const Tensor& beta, float scale, const Tensor& ssm_states,
+                             const Tensor& valid_columns, const Tensor& initial_state_slots,
+                             Tensor& key_record, Tensor& value_record, Tensor& g_record,
+                             Tensor& beta_record, Tensor& out, std::int32_t dv_dim,
+                             std::int32_t num_householder, std::int32_t width,
+                             cudaStream_t stream) {
+    if (valid_columns.data == nullptr) {
+        launch_gdp_record_typed<false, StateT, Map>(
+            q, k, v, g, beta, scale, ssm_states, valid_columns, initial_state_slots, key_record,
+            value_record, g_record, beta_record, out, dv_dim, num_householder, width, stream);
+    } else {
+        launch_gdp_record_typed<true, StateT, Map>(
+            q, k, v, g, beta, scale, ssm_states, valid_columns, initial_state_slots, key_record,
+            value_record, g_record, beta_record, out, dv_dim, num_householder, width, stream);
+    }
+}
+
+void launch_gdp_record(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
+                       const Tensor& beta, float scale, const Tensor& ssm_states,
+                       const Tensor& valid_columns, const Tensor& initial_state_slots,
+                       Tensor& key_record, Tensor& value_record, Tensor& g_record,
+                       Tensor& beta_record, Tensor& out, cudaStream_t stream, GdnHeadMap map) {
+    const auto width            = q.ne[2];
+    const auto dv_dim           = static_cast<std::int32_t>(v.ne[0]);
+    const auto num_householder  = static_cast<std::int32_t>(k.ne[2] / width);
+    if (width <= 0 || width > kGdpRecordMaxTokens || dv_dim <= 0 || dv_dim > kStateDim ||
+        dv_dim % kBlockDv != 0 || num_householder <= 0) {
+        throw std::invalid_argument("GDP record: invalid width, Dv, or householder count");
+    }
+    if (map == GdnHeadMap::Tiled) {
+        if (ssm_states.dtype == DType::FP32) {
+            launch_gdp_record_fixed<float, GdnHeadMap::Tiled>(
+                q, k, v, g, beta, scale, ssm_states, valid_columns, initial_state_slots, key_record,
+                value_record, g_record, beta_record, out, dv_dim, num_householder, width, stream);
+            return;
+        }
+        throw std::invalid_argument(
+            "GDP record: the tiled head map needs an FP32 state (q/k are always normalized)");
+    }
+    if (ssm_states.dtype == DType::FP16) {
+        launch_gdp_record_fixed<__half, GdnHeadMap::Blocked>(
+            q, k, v, g, beta, scale, ssm_states, valid_columns, initial_state_slots, key_record,
+            value_record, g_record, beta_record, out, dv_dim, num_householder, width, stream);
+    } else {
+        launch_gdp_record_fixed<float, GdnHeadMap::Blocked>(
+            q, k, v, g, beta, scale, ssm_states, valid_columns, initial_state_slots, key_record,
+            value_record, g_record, beta_record, out, dv_dim, num_householder, width, stream);
+    }
+}
+
+template <class StateT, GdnHeadMap Map>
+void launch_gdp_fold_typed(const GdpReplayRecords& records, const GdpFoldStates<StateT>& states,
+                            const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
+                            cudaStream_t stream) {
+    const auto heads = head_map<Map>::of(records.spec.qk_heads, records.spec.value_heads);
+    const std::int32_t tiles_per_layer = records.spec.dv_dim / kBlockDv;
+    const dim3 grid(static_cast<unsigned>(records.spec.value_heads),
+                    static_cast<unsigned>(active_rows),
+                    static_cast<unsigned>(records.spec.layers * tiles_per_layer));
+    const dim3 block(kWarpSize, kNumWarps, 1);
+    const GdpFoldAccess<StateT, Map> access{
+        static_cast<const __nv_bfloat16*>(records.key.data),
+        static_cast<const __nv_bfloat16*>(records.value.data),
+        static_cast<const float*>(records.g.data),
+        static_cast<const float*>(records.beta.data),
+        states.base,
+        rows,
+        states.layer_stride,
+        records.spec.record_capacity,
+        records.spec.width,
+        records.spec.dv_dim,
+        records.spec.num_householder,
+        heads,
+    };
+    recurrent_gdp_fold_kernel<StateT, Map><<<grid, block, 0, stream>>>(access);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_gdp_fold(const GdpReplayRecords& records, GdpFoldStatesBase& states,
+                     const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
+                     cudaStream_t stream) {
+    if (active_rows <= 0 || active_rows > kGdpFoldMaxRows) {
+        throw std::invalid_argument("GDP fold: invalid active row count");
+    }
+    if (records.spec.map == GdnHeadMap::Tiled) {
+        if (states.dtype != DType::FP32) {
+            throw std::invalid_argument("GDP fold: the tiled head map needs an FP32 state");
+        }
+        launch_gdp_fold_typed<float, GdnHeadMap::Tiled>(records, states.as<float>(), rows,
+                                                        active_rows, stream);
+        return;
+    }
+    if (states.dtype == DType::FP16) {
+        launch_gdp_fold_typed<__half, GdnHeadMap::Blocked>(records, states.as<__half>(), rows,
+                                                           active_rows, stream);
+    } else {
+        launch_gdp_fold_typed<float, GdnHeadMap::Blocked>(records, states.as<float>(), rows,
+                                                          active_rows, stream);
+    }
+}
+
 void launch_recurrent_batch_update(const Tensor& q, const Tensor& k, const Tensor& v,
                                    const Tensor& g, const Tensor& beta, float scale,
                                    bool normalize_qk, Tensor& ssm_states,
