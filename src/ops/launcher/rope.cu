@@ -1,4 +1,5 @@
 // ninfer::ops - rope launcher: private token-count tuning and generic fallback.
+#include <algorithm>
 #include "ops/launcher/rope.h"
 
 #include "core/device.h" // CUDA_CHECK
@@ -191,10 +192,12 @@ bool launch_fixed_single_dispatch(const Tensor& positions, int rotary_dim, float
 
 void launch_generic(const Tensor& positions, int rotary_dim, float theta, Tensor* q, Tensor* k,
                     cudaStream_t stream) {
-    constexpr int block = 128;
+    constexpr int block = 256;
     Tensor& sample      = q != nullptr ? *q : *k;
     const int tokens    = sample.ne[2];
-    rope_generic_kernel<<<tokens, block, 0, stream>>>(
+    const int heads     = (q == nullptr ? 0 : q->ne[1]) + (k == nullptr ? 0 : k->ne[1]);
+    const int groups    = std::max(1, (heads + block / 32 - 1) / (block / 32));
+    rope_generic_kernel<<<dim3(tokens, groups), block, 0, stream>>>(
         static_cast<const std::int32_t*>(positions.data), positions.ne[1],
         q == nullptr ? nullptr : static_cast<__nv_bfloat16*>(q->data),
         k == nullptr ? nullptr : static_cast<__nv_bfloat16*>(k->data), sample.ne[0], rotary_dim,
