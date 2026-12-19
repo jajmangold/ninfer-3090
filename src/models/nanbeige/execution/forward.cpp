@@ -33,6 +33,7 @@
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/silu_mul.h"
 #include "models/nanbeige/execution/q8_weights.h"
+#include "models/nanbeige/execution/kv_rotate.h"
 #include "ninfer/ops/linear.h"
 #include "ops/linear/bf16/bf16_tensor_core_sm70.h"
 #include "ops/linear/common/sm70_tensor_core.h"
@@ -358,6 +359,7 @@ struct Forward::Impl {
     std::vector<std::vector<VisitCache>> slot_visits; // [slot][visit] paged caches
     // DFlash2 taps (NB-017): one FP32 [hidden, max_chunk] buffer per tapped visit.
     KvCacheStorage kv_storage_cached = KvCacheStorage::BFloat16;
+    bool kv_rotate = std::getenv("NINFER_NB_I4_NO_ROTATE") == nullptr; // Int4Group32: rotate q and k (Hadamard-128)
     std::vector<std::uint32_t> options_tap_visits;
     std::vector<std::vector<DeviceBuffer>> slot_tap_buffers; // [slot][tap]
     std::vector<std::vector<Tensor>> slot_tap_views;
@@ -795,6 +797,10 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
             }
 
             ops::rope(positions_tensor, head_dim, c.rope_theta, qq, kk, execution);
+            if (impl.kv_storage_cached == KvCacheStorage::Int4Group32 && impl.kv_rotate) {
+                hadamard128_bf16_inplace(qq, stream);
+                hadamard128_bf16_inplace(kk, stream);
+            }
 
             Tensor attn_out = impl.workspace.alloc(DType::BF16, {head_dim, heads, T});
             ops::causal_gqa_attention(qq, kk, vv, positions_tensor, valid_columns_tensor,
@@ -1114,6 +1120,10 @@ const Tensor& Forward::run_batched(std::span<const BatchedRun> runs, bool all_lo
             tc_or_fp32_linear("value", nq, projection_weight(impl.model.weight(w.attention.value).view, kv, H), projection_tensor(impl.model.weight(w.attention.value).view, kv, H), vv_flat, &impl.workspace, stream, impl.cublas, &impl.q8_);
         }
         ops::rope(positions_tensor, head_dim, c.rope_theta, qq, kk, execution);
+        if (impl.kv_storage_cached == KvCacheStorage::Int4Group32 && impl.kv_rotate) {
+            hadamard128_bf16_inplace(qq, stream);
+            hadamard128_bf16_inplace(kk, stream);
+        }
         Tensor attn_out = impl.workspace.alloc(DType::BF16, {head_dim, heads, total});
         // Attention (and its KV append) stays per sequence, in the sequence's slot.
         for (std::uint32_t si = 0; si < nseq; ++si) {
