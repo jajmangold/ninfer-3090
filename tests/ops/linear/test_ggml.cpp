@@ -29,6 +29,13 @@
 // columns to 16): within the FP64 criterion like every route, and column for column the one-column
 // call's bits at every width 1..16 (the column-identity check below runs to 16 where it covers K).
 //
+// The sm_70 tensor-core route of the IQ4_XS linears (ggml_iq4_hmma.cu: K = 3072 from 8 columns,
+// K = 6144/10752 from 9 via the gx stage) at T = 8, 9, 12, 16 on (10752,3072), (3072,10752) and
+// (3072,6144): column for column bit-identical to the one-column GEMV, as designed. None of the
+// three shapes registers linear_add, so the residual variant is not covered here. A weight two
+// bytes past a 16-byte boundary refuses the tensor-core route; its fallback must still be
+// column-identical.
+//
 // linear_pair over GGML weights (its decode route, T = 1..8): every ordered pair of IQ4_XS, IQ3_S,
 // Q6_K, Q5_K and Q4_K at both registered pair shapes, each output against the same FP64 oracle and bit for
 // bit against linear() on its own weight; and its admission.
@@ -985,6 +992,70 @@ void time_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
     cuda_check(cudaEventDestroy(stop), "event");
 }
 
+// IQ4_XS tensor-core route (sm_70) column identity: at T = 8, 9, 12, 16 every column equals the
+// one-column (T = 1) GEMV call bit for bit, on the three registered shapes the route serves. The
+// route only runs where ggml_iq4_hmma_covers (K = 3072) or the gx stage applies (K = 6144/10752,
+// T >= 9); elsewhere (non-sm_70 build, NINFER_GGML_IQ4_HMMA=0) the case reports a skip per shape
+// rather than asserting. A misaligned weight (offset +2, as in admission()) additionally checks
+// the fallback route is column-identical. linear_add registers none of these shapes, so the
+// residual variant cannot be exercised through the public Op.
+int iq4_hmma_column_identity(QType format_filter, std::int32_t n_filter, std::int32_t k_filter) {
+    if (format_filter != QType::GGML_IQ4_XS) return 0;
+    int failures = 0;
+    for (const auto& [n, k] : std::initializer_list<std::pair<std::int32_t, std::int32_t>>{
+             {10752, 3072}, {3072, 10752}, {3072, 6144}}) {
+        if (n_filter != 0 && (n_filter != n || k_filter != k)) continue;
+        const std::string label = "linear ggml_iq4_xs [" + std::to_string(n) + "," + std::to_string(k) + "]";
+        const auto blocks       = make_blocks(QType::GGML_IQ4_XS, n, k, static_cast<std::uint32_t>(n * 131 + k * 7));
+        const auto x_bits       = make_activation(k, 16, 0x5bd1e995U ^ static_cast<std::uint32_t>(k));
+        DeviceBuffer storage(blocks.size() + 16);
+        cuda_check(cudaMemset(storage.p, 0, blocks.size() + 16), "zero");
+        storage.copy_from_host(blocks.data(), blocks.size());
+        DeviceBuffer d_x(x_bits.size() * 2);
+        d_x.copy_from_host(x_bits.data(), x_bits.size() * 2);
+        DeviceBuffer d_out(static_cast<std::size_t>(n) * 16 * 2);
+        const Weight aligned = device_weight(QType::GGML_IQ4_XS, n, k, storage);
+        Weight misaligned    = aligned;
+        misaligned.payload   = static_cast<std::byte*>(storage.p) + 2;
+        misaligned.qdata     = misaligned.payload;
+        const auto run = [&](const Weight& w, std::int32_t first, std::int32_t t) {
+            const std::size_t capacity =
+                ops::detail::ggml_linear_workspace_capacity_bytes(QType::GGML_IQ4_XS, n, k, false, t, t);
+            DeviceArena workspace(std::max<std::size_t>(capacity, 256));
+            Tensor x(static_cast<std::uint16_t*>(d_x.p) + static_cast<std::size_t>(first) * k, DType::BF16, {k, t});
+            Tensor out(d_out.p, DType::BF16, {n, t});
+            ops::detail::ggml_linear_dispatch(x, w, out, false, false, &workspace, nullptr);
+            cuda_check(cudaDeviceSynchronize(), "iq4_hmma column identity");
+            return download_bf16(d_out.p, static_cast<std::size_t>(n) * t);
+        };
+        const auto check = [&](const Weight& w, const char* what) {
+            std::vector<std::vector<std::uint16_t>> single;
+            for (std::int32_t c = 0; c < 16; ++c) single.push_back(run(w, c, 1));
+            for (const std::int32_t t : {8, 9, 12, 16}) {
+                const auto wide = run(w, 0, t);
+                for (std::int32_t c = 0; c < t; ++c) {
+                    if (!std::equal(single[c].begin(), single[c].end(),
+                                    wide.begin() + static_cast<std::size_t>(c) * n)) {
+                        std::cerr << label << " " << what << " T=" << t << ": column " << c
+                                  << " differs from the one-column call\n";
+                        ++failures;
+                    }
+                }
+            }
+        };
+        const bool any_route = ops::detail::ggml_iq4_hmma_covers(n, k, 8) ||
+                               ops::detail::ggml_iq4_hmma_gx_stage_bytes(k) != 0;
+        if (!any_route) {
+            std::cout << label << ": SKIP iq4_hmma column identity (tensor-core route not built/enabled)\n";
+            continue;
+        }
+        check(aligned, "T-column");
+        check(misaligned, "misaligned fallback");
+        std::cout << label << " iq4_hmma: T={8,9,12,16} columns bit-identical to T=1 (aligned and misaligned)\n";
+    }
+    return failures;
+}
+
 QType parse_format(std::string_view name) {
     for (const QType f : {QType::GGML_IQ4_XS, QType::GGML_IQ3_S, QType::GGML_Q6_K, QType::GGML_Q5_K,
                           QType::GGML_Q4_K, QType::GGML_IQ4_NL, QType::GGML_Q8_0, QType::GGML_Q2_0}) {
@@ -1053,6 +1124,7 @@ int main(int argc, char** argv) {
             for (const std::int32_t kk : {640, 1280, 2304, 2560, 4096, 5120, 6144, 8192}) failures += cast_exact(kk, 300);
             failures += cast_probe();
         }
+        failures += iq4_hmma_column_identity(format, n, k);
         for (const auto& shape : ops::detail::kGgmlLinearShapes) {
             if (have_format && shape.format != format) continue;
             if (n != 0 && (shape.n != n || shape.k != k)) continue;
