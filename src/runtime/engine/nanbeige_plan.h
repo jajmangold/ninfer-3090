@@ -33,6 +33,8 @@ struct NanbeigePlan {
     std::uint32_t ngram_min_match = 12;
     // KV cache storage from --kv-dtype (NB-016): BF16 or Int8Group64.
     KvCacheStorage kv_storage = KvCacheStorage::BFloat16;
+    // --kv-capacity N with several lanes: one KV pool of N tokens shared by the lanes (0: each lane owns max_context).
+    std::uint32_t shared_kv_tokens = 0;
     // DFlash2 neural drafting (NB-017): --spec dflash2 --draft-model DIR.
     bool dflash2_enabled            = false;
     std::string draft_model_dir;
@@ -94,8 +96,9 @@ inline void validate_nanbeige_options(const EngineOptions& options) {
     note(options.kv_cache != KvCacheStorage::BFloat16 &&
              options.kv_cache != KvCacheStorage::Int8Group64,
          "--kv-dtype");
-    note(options.kv_capacity.mode != KvCapacityMode::Explicit || options.kv_capacity.explicit_tokens != options.max_context,
-         "--kv-capacity (the context is --max-context)");
+    note(options.kv_capacity.mode != KvCapacityMode::Explicit ||
+             (options.kv_capacity.explicit_tokens != options.max_context && options.max_concurrency <= 1),
+         "--kv-capacity (the context is --max-context; with several lanes it sets a shared pool)");
     note(!options.use_cuda_graph, "--no-cuda-graph");
     note(options.prefill_schedule.layer_slices != 0, "--prefill-layer-slices");
     note(options.progress_anchor_tokens != 0, "--progress-anchor-tokens");
@@ -154,6 +157,10 @@ inline NanbeigePlan plan_nanbeige_options(const EngineOptions& options) {
     plan.ngram_draft_tokens = options.speculative.ngram_draft_tokens;
     plan.ngram_min_match    = options.speculative.ngram_min_match;
     plan.kv_storage         = options.kv_cache;
+    if (options.max_concurrency > 1 && options.kv_capacity.mode == KvCapacityMode::Explicit &&
+        options.kv_capacity.explicit_tokens != 0 && options.kv_capacity.explicit_tokens != options.max_context) {
+        plan.shared_kv_tokens = options.kv_capacity.explicit_tokens;
+    }
     plan.dflash2_enabled    = options.speculative.backend == SpeculativeBackend::DFlash2 &&
                               !options.speculative.draft_model.empty();
     plan.draft_model_dir    = options.speculative.draft_model;

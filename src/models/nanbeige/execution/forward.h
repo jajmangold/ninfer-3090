@@ -46,6 +46,10 @@ struct ForwardOptions {
     // DFlash2 drafter taps (NB-017): visit indices whose post-visit hidden states (FP32,
     // [hidden, max_chunk] per tap) the last run wrote, in order. Empty disables tap capture.
     std::vector<std::uint32_t> drafter_tap_visits;
+    // 0: every slot owns a full max_context KV cache. N > 0 with several slots: one pool of N tokens
+    // shared by all slots, pages handed out as a sequence grows and returned when it ends or rewinds
+    // (a run that finds the pool empty throws). Checkpoint capture/restore is not available then.
+    std::uint32_t shared_kv_tokens = 0;
 };
 
 // The state of a sequence at one position, on the device: a copy of every visit's KV cache (44 caches,
@@ -107,6 +111,8 @@ public:
     // Slot position/rewind (slot 0 mirrors position()/rewind_to()).
     [[nodiscard]] std::int32_t position_slot(std::uint32_t slot) const;
     void rewind_slot(std::uint32_t slot, std::int32_t position);
+    // The sequence in `slot` is over: with a shared KV pool its pages go back to the pool. No-op otherwise.
+    void release_slot(std::uint32_t slot) noexcept;
 
     // Like run(), but returns FP32 logits [vocab, T] for EVERY position (column t is the
     // distribution after the token at start + t). For speculative verification. Never graphed.

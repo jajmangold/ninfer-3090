@@ -368,6 +368,36 @@ struct Forward::Impl {
     DeviceBuffer positions_buffer;     // [max_context] I32
     DeviceBuffer valid_columns_buffer; // [1] I32, value start + T (written per call)
     DeviceBuffer kv_table_rows_buffer; // [1] I32, value 0
+    // Shared KV pool (ForwardOptions::shared_kv_tokens): page ids are handed out per slot, identical in
+    // every visit's cache, and each slot's block table (one buffer, shared by its visits) maps logical to pool pages.
+    bool shared_kv = false;
+    std::int32_t table_pages = 0;
+    std::vector<std::vector<std::int32_t>> slot_pages;
+    std::vector<std::int32_t> free_pages;
+    std::vector<DeviceBuffer> slot_tables;
+    void kv_grow(std::uint32_t slot, std::int64_t end_position) {
+        if (!shared_kv) { return; }
+        const std::size_t need = static_cast<std::size_t>((end_position + kPagedKVPageSize - 1) / kPagedKVPageSize);
+        auto& pages_of = slot_pages.at(slot);
+        bool changed = false;
+        while (pages_of.size() < need) {
+            if (free_pages.empty()) { throw std::runtime_error("nanbeige forward: the shared KV pool is exhausted"); }
+            pages_of.push_back(free_pages.back());
+            free_pages.pop_back();
+            changed = true;
+        }
+        if (changed) {
+            std::vector<std::int32_t> table(static_cast<std::size_t>(table_pages), 0);
+            std::copy(pages_of.begin(), pages_of.end(), table.begin());
+            slot_tables[slot].copy_from_host(table.data(), table.size() * sizeof(std::int32_t));
+        }
+    }
+    void kv_shrink(std::uint32_t slot, std::int64_t keep_position) noexcept {
+        if (!shared_kv) { return; }
+        const std::size_t need = static_cast<std::size_t>((keep_position + kPagedKVPageSize - 1) / kPagedKVPageSize);
+        auto& pages_of = slot_pages[slot];
+        while (pages_of.size() > need) { free_pages.push_back(pages_of.back()); pages_of.pop_back(); }
+    }
     DeviceBuffer logits;               // [vocab, 1] FP32
     Tensor logits_view;                // persistent [vocab, 1] view of `logits`
     DeviceBuffer logits_multi;         // [vocab, kMaxMultiLogitsColumns] FP32, lazily allocated
@@ -515,19 +545,23 @@ Forward::Forward(const Model& model, ForwardOptions options, cudaStream_t stream
     // slot p % 64; the append kernel derives the page from the absolute position, so incremental appends
     // land in the right pages and cached keys are read back across calls.
     const std::int32_t capacity = (max_context + kPagedKVPageSize - 1) / kPagedKVPageSize * kPagedKVPageSize;
-    const std::int32_t pages = capacity / kPagedKVPageSize;
+    const std::int32_t pages = capacity / kPagedKVPageSize; // pages one sequence can span (the block table length)
+    impl.shared_kv = options.shared_kv_tokens != 0 && options.limits.max_sequences > 1;
+    const std::int32_t plane_pages =
+        impl.shared_kv ? static_cast<std::int32_t>((options.shared_kv_tokens + kPagedKVPageSize - 1) / kPagedKVPageSize) : pages;
+    impl.table_pages = pages;
     const KvCacheStorage kv_storage    = options.kv_storage;
     impl.kv_storage_cached             = kv_storage;
     const PagedKVStorageLayout layout  = paged_kv_storage_layout(kv_storage, head_dim);
     const auto plane_bytes = [&](const PagedKVVectorLayout& vec) {
         return static_cast<std::size_t>(vec.data_leading_extent) *
                static_cast<std::size_t>(kPagedKVPageSize) * static_cast<std::size_t>(kv_heads) *
-               static_cast<std::size_t>(pages) * dtype_size(vec.data_dtype);
+               static_cast<std::size_t>(plane_pages) * dtype_size(vec.data_dtype);
     };
     const auto scale_bytes = [&](const PagedKVVectorLayout& vec) {
         return static_cast<std::size_t>(vec.scale_leading_extent) *
                static_cast<std::size_t>(kPagedKVPageSize) * static_cast<std::size_t>(kv_heads) *
-               static_cast<std::size_t>(pages) * dtype_size(vec.scale_dtype);
+               static_cast<std::size_t>(plane_pages) * dtype_size(vec.scale_dtype);
     };
     const std::uint32_t n_slots = std::max<std::uint32_t>(options.limits.max_sequences, 1);
     impl.slot_positions.assign(n_slots, 0);
@@ -539,36 +573,58 @@ Forward::Forward(const Model& model, ForwardOptions options, cudaStream_t stream
     impl.slot_logits_views.resize(n_slots);
     impl.slot_multi_views.resize(n_slots);
     impl.slot_visits.resize(n_slots);
-    for (auto& slot_caches : impl.slot_visits) {
-    slot_caches.resize(static_cast<std::size_t>(c.num_layer_visits));
-    for (auto& vc : slot_caches) {
-        vc.k = DeviceBuffer(plane_bytes(layout.key));
-        vc.v = DeviceBuffer(plane_bytes(layout.value));
-        if (layout.key.has_scale()) vc.k_scale = DeviceBuffer(scale_bytes(layout.key));
-        if (layout.value.has_scale()) vc.v_scale = DeviceBuffer(scale_bytes(layout.value));
-        vc.block_table = DeviceBuffer(static_cast<std::size_t>(pages) * sizeof(std::int32_t));
-        std::vector<std::int32_t> block_table(pages);
-        for (std::int32_t i = 0; i < pages; ++i) { block_table[i] = i; }
-        vc.block_table.copy_from_host(block_table.data(), static_cast<std::size_t>(pages) * sizeof(std::int32_t));
-        vc.view = PagedKVLayerView{
-            Tensor(vc.k.p, layout.key.data_dtype,
-                   {layout.key.data_leading_extent, kPagedKVPageSize, kv_heads, pages}),
-            Tensor(vc.v.p, layout.value.data_dtype,
-                   {layout.value.data_leading_extent, kPagedKVPageSize, kv_heads, pages}),
-            layout.key.has_scale()
-                ? Tensor(vc.k_scale.p, layout.key.scale_dtype,
-                         {layout.key.scale_leading_extent, kPagedKVPageSize, kv_heads, pages})
-                : Tensor{},
-            layout.value.has_scale()
-                ? Tensor(vc.v_scale.p, layout.value.scale_dtype,
-                         {layout.value.scale_leading_extent, kPagedKVPageSize, kv_heads, pages})
-                : Tensor{},
-            Tensor(vc.block_table.p, DType::I32, {pages}),
-            head_dim,
-            kv_heads,
-            kv_storage};
-        vc.batch_view = single_row_paged_kv_batch_view(vc.view);
+    if (impl.shared_kv) {
+        impl.slot_pages.assign(n_slots, {});
+        impl.slot_tables.resize(n_slots);
+        for (std::int32_t pg = plane_pages - 1; pg >= 0; --pg) { impl.free_pages.push_back(pg); }
+        for (auto& table : impl.slot_tables) {
+            table = DeviceBuffer(static_cast<std::size_t>(pages) * sizeof(std::int32_t));
+            std::vector<std::int32_t> zeros(static_cast<std::size_t>(pages), 0);
+            table.copy_from_host(zeros.data(), zeros.size() * sizeof(std::int32_t));
+        }
     }
+    for (std::size_t slot_index = 0; slot_index < impl.slot_visits.size(); ++slot_index) {
+        auto& slot_caches = impl.slot_visits[slot_index];
+        slot_caches.resize(static_cast<std::size_t>(c.num_layer_visits));
+        for (std::size_t visit = 0; visit < slot_caches.size(); ++visit) {
+            auto& vc = slot_caches[visit];
+            const bool owner = !impl.shared_kv || slot_index == 0;
+            if (owner) {
+                vc.k = DeviceBuffer(plane_bytes(layout.key));
+                vc.v = DeviceBuffer(plane_bytes(layout.value));
+                if (layout.key.has_scale()) vc.k_scale = DeviceBuffer(scale_bytes(layout.key));
+                if (layout.value.has_scale()) vc.v_scale = DeviceBuffer(scale_bytes(layout.value));
+            }
+            const auto& planes = owner ? vc : impl.slot_visits[0][visit];
+            void* table_ptr = nullptr;
+            if (impl.shared_kv) {
+                table_ptr = impl.slot_tables[slot_index].p;
+            } else {
+                vc.block_table = DeviceBuffer(static_cast<std::size_t>(pages) * sizeof(std::int32_t));
+                std::vector<std::int32_t> block_table(pages);
+                for (std::int32_t i = 0; i < pages; ++i) { block_table[i] = i; }
+                vc.block_table.copy_from_host(block_table.data(), static_cast<std::size_t>(pages) * sizeof(std::int32_t));
+                table_ptr = vc.block_table.p;
+            }
+            vc.view = PagedKVLayerView{
+                Tensor(planes.k.p, layout.key.data_dtype,
+                       {layout.key.data_leading_extent, kPagedKVPageSize, kv_heads, plane_pages}),
+                Tensor(planes.v.p, layout.value.data_dtype,
+                       {layout.value.data_leading_extent, kPagedKVPageSize, kv_heads, plane_pages}),
+                layout.key.has_scale()
+                    ? Tensor(planes.k_scale.p, layout.key.scale_dtype,
+                             {layout.key.scale_leading_extent, kPagedKVPageSize, kv_heads, plane_pages})
+                    : Tensor{},
+                layout.value.has_scale()
+                    ? Tensor(planes.v_scale.p, layout.value.scale_dtype,
+                             {layout.value.scale_leading_extent, kPagedKVPageSize, kv_heads, plane_pages})
+                    : Tensor{},
+                Tensor(table_ptr, DType::I32, {pages}),
+                head_dim,
+                kv_heads,
+                kv_storage};
+            vc.batch_view = single_row_paged_kv_batch_view(vc.view);
+        }
     }
 
     impl.options_tap_visits = options.drafter_tap_visits;
@@ -671,6 +727,8 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
     // (DeviceBuffer::copy_from_host): wait for the previous call's kernels, which may still be reading
     // them (back-to-back prefill chunks, observed once attention got faster).
     CUDA_CHECK(cudaStreamSynchronize(impl.stream));
+    if (start == 0) { impl.kv_shrink(slot, 0); }
+    impl.kv_grow(slot, static_cast<std::int64_t>(start) + T);
     std::vector<std::int32_t> positions(T);
     for (std::int32_t i = 0; i < T; ++i) { positions[i] = start + i; }
     impl.positions_buffer.copy_from_host(positions.data(), static_cast<std::size_t>(T) * sizeof(std::int32_t));
@@ -1019,6 +1077,10 @@ const Tensor& Forward::run_batched(std::span<const BatchedRun> runs, bool all_lo
         valid_host[run.slot] = run.start + Wi;
     }
     CUDA_CHECK(cudaStreamSynchronize(impl.stream)); // see run_impl: the staging copies are not stream-ordered
+    for (std::uint32_t si = 0; si < nseq; ++si) {
+        if (runs[si].start == 0) { impl.kv_shrink(runs[si].slot, 0); }
+        impl.kv_grow(runs[si].slot, static_cast<std::int64_t>(runs[si].start) + static_cast<std::int64_t>(runs[si].tokens.size()));
+    }
     impl.ids_b.copy_from_host(ids_host.data(), ids_host.size() * 4);
     impl.positions_b.copy_from_host(positions_host.data(), positions_host.size() * 4);
     impl.valid_b.copy_from_host(valid_host.data(), valid_host.size() * 4);
@@ -1218,6 +1280,7 @@ void Forward::rewind_to(std::int32_t position) {
     // valid-columns bound (start + T) never reads them. Captured checkpoints at later positions
     // are the caller's responsibility to drop (Program does).
     impl.slot_positions[0] = position;
+    impl.kv_shrink(0, position);
 }
 
 std::int32_t Forward::position() const noexcept { return impl_->slot_positions[0]; }
@@ -1232,6 +1295,12 @@ void Forward::rewind_slot(std::uint32_t slot, std::int32_t position) {
         throw std::invalid_argument("nanbeige forward: rewind target outside the run sequence");
     }
     impl.slot_positions[slot] = position;
+    impl.kv_shrink(slot, position);
+}
+
+void Forward::release_slot(std::uint32_t slot) noexcept {
+    Impl& impl = *impl_;
+    if (slot < impl.slot_pages.size()) { impl.kv_shrink(slot, 0); }
 }
 
 KvCacheStorage Forward::kv_storage() const noexcept { return impl_->kv_storage_cached; }
@@ -1256,6 +1325,7 @@ struct ForwardCheckpoint::Impl {
 
 void Forward::capture(ForwardCheckpoint& into) {
     Impl& impl = *impl_;
+    if (impl.shared_kv) { throw std::logic_error("nanbeige forward: checkpoints are not available with a shared KV pool"); }
     if (into.impl_ == nullptr) {
         into.impl_ = std::make_unique<ForwardCheckpoint::Impl>();
     }
@@ -1292,6 +1362,7 @@ void Forward::capture(ForwardCheckpoint& into) {
 
 void Forward::restore(const ForwardCheckpoint& from) {
     Impl& impl = *impl_;
+    if (impl.shared_kv) { throw std::logic_error("nanbeige forward: checkpoints are not available with a shared KV pool"); }
     // The checkpoint's byte count must match this forward's total cache bytes (the block tables are the
     // identity table, fixed, and are not part of the copied state).
     std::size_t total = 0;
@@ -1334,6 +1405,7 @@ std::size_t Forward::device_bytes() const noexcept {
     for (const auto& caches : impl_->slot_visits) {
         for (const auto& vc : caches) { total += vc.k.bytes + vc.v.bytes + vc.k_scale.bytes + vc.v_scale.bytes + vc.block_table.bytes; }
     }
+    for (const auto& table : impl_->slot_tables) { total += table.bytes; }
     for (const auto& taps : impl_->slot_tap_buffers) {
         for (const auto& tb : taps) { total += tb.bytes; }
     }

@@ -1690,7 +1690,8 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
     }
     if (options.max_context == 0) { throw std::invalid_argument("--max-context must be positive"); }
     if (options.kv_capacity.mode == KvCapacityMode::Explicit &&
-        options.kv_capacity.explicit_tokens < options.max_context) {
+        options.kv_capacity.explicit_tokens < options.max_context && options.max_concurrency <= 1) {
+        // With several lanes a smaller capacity is a KV pool shared by the lanes (Nanbeige).
         throw std::invalid_argument("--kv-capacity must be at least --max-context");
     }
     if (options.fit_context_floor != 0) {

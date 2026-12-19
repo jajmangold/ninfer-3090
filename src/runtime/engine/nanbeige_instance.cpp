@@ -92,6 +92,7 @@ ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceConte
                               .max_chunk = wanted.prefill_chunk,
                               .max_sequences = std::max<std::uint32_t>(options.max_concurrency, 1)};
     forward_options.kv_storage = wanted.kv_storage;
+    forward_options.shared_kv_tokens = wanted.shared_kv_tokens;
     if (draft_release != nullptr) {
         forward_options.drafter_tap_visits = draft_release->config().target_visits;
     }
@@ -133,7 +134,7 @@ ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceConte
     resolution.requested_context          = options.max_context;
     resolution.main_page_groups           = instance->program->memory_summary().kv_capacity_page_groups;
     resolution.maximum_main_page_groups   = resolution.main_page_groups;
-    resolution.resolved_tokens            = options.max_context;
+    resolution.resolved_tokens            = wanted.shared_kv_tokens != 0 ? wanted.shared_kv_tokens : options.max_context;
     resolution.runtime_reservation_bytes  = instance->forward->device_bytes();
     resolution.available_after_weights_bytes = after_weights;
     resolution.available_after_startup_bytes = device_free();

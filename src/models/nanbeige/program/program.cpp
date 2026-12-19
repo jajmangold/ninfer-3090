@@ -301,6 +301,7 @@ Program::LaneState& Program::lane_state(SequenceHandle sequence) const {
 }
 
 void Program::reset_lane(LaneState& state) noexcept {
+    forward_.release_slot(state.slot); // a shared KV pool takes the sequence's pages back
     if (state.lane.base && !state.lane.base->reuse) {
         state.held.clear();
         state.checkpoints.clear();
