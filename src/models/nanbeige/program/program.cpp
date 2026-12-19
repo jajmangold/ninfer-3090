@@ -1,3 +1,4 @@
+#include <cstdlib>
 // Written for NInfer-3090. See program.h.
 
 #include "models/nanbeige/program/program.h"
@@ -48,6 +49,25 @@ RequestBasePlan& RequestBasePlan::operator=(RequestBasePlan&&) noexcept = defaul
 RequestBasePlan::~RequestBasePlan()                                     = default;
 const runtime::RequestPlanSummary& RequestBasePlan::summary() const noexcept { return impl_->summary; }
 const qwen3_5::PreparedContextCache& RequestBasePlan::context_cache() const noexcept { return impl_->context_cache; }
+
+
+namespace {
+// Adaptive DFlash2 draft length. Measured acceptance is bimodal: a lane is either locked on (accepts the whole
+// block) or misses within the first token or two, so a miss shrinks the next draft to save verify width and a
+// full accept doubles it back. NINFER_NB_ADAPT=0 restores the fixed length.
+bool adaptive_draft_length() {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_NB_ADAPT");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+std::uint32_t next_draft_length(std::uint32_t drafted, std::uint32_t accepted, std::uint32_t max_len) {
+    if (!adaptive_draft_length() || drafted == 0) { return 0; }
+    if (accepted >= drafted) { return std::min(max_len, std::max<std::uint32_t>(drafted * 2, 2)); }
+    return std::min(max_len, std::max<std::uint32_t>(2, accepted + 2));
+}
+} // namespace
 
 Program::Program(Forward& forward, DeviceContext& device, ProgramOptions options)
     : forward_(forward), device_(device), options_(options) {
@@ -288,6 +308,7 @@ void Program::reset_lane(LaneState& state) noexcept {
     state.spec_rounds = state.spec_drafted = state.spec_accepted = state.spec_fallback = 0;
     state.ngram_rounds = state.ngram_drafted = state.ngram_accepted = 0;
     state.spec_accepted_per_position.clear();
+    state.spec_len = 0;
     state.ngram_index.reset();
     state.logits = nullptr;
 }
@@ -491,6 +512,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                                                work.budget > 0 ? work.budget - 1 : 0U,
                                                options_.prefill_chunk > 0 ? options_.prefill_chunk - 1 : 0U,
                                                static_cast<std::uint32_t>(Forward::kMaxMultiLogitsColumns) - 1});
+                if (adaptive_draft_length() && st.spec_len > 0) { kmax = std::min(kmax, st.spec_len); }
                 if (kmax > 0) {
                     work.drafts = st.drafter->draft(std::span<const TokenId>(st.lane.history),
                                                     static_cast<std::int32_t>(kmax));
@@ -566,6 +588,8 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                         work.st->spec_accepted_per_position.resize(work.drafts.size(), 0);
                     }
                     for (std::uint32_t i = 0; i < accepted; ++i) { ++work.st->spec_accepted_per_position[i]; }
+                    work.st->spec_len = next_draft_length(static_cast<std::uint32_t>(work.drafts.size()), accepted,
+                                                          static_cast<std::uint32_t>(work.st->drafter->max_drafts()));
                 } else {
                     ++work.st->ngram_rounds;
                     work.st->ngram_drafted += work.drafts.size();
@@ -628,6 +652,8 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                             st.spec_accepted_per_position.resize(work.drafts.size(), 0);
                         }
                         for (std::uint32_t i = 0; i < accepted; ++i) { ++st.spec_accepted_per_position[i]; }
+                        st.spec_len = next_draft_length(static_cast<std::uint32_t>(work.drafts.size()), accepted,
+                                                        static_cast<std::uint32_t>(st.drafter->max_drafts()));
                     } else {
                         ++st.ngram_rounds;
                         st.ngram_drafted += work.drafts.size();

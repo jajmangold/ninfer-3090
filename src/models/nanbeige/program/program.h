@@ -461,6 +461,7 @@ private:
         std::uint64_t spec_rounds = 0, spec_drafted = 0, spec_accepted = 0, spec_fallback = 0;
         std::uint64_t ngram_rounds = 0, ngram_drafted = 0, ngram_accepted = 0;
         std::vector<std::uint64_t> spec_accepted_per_position;
+        std::uint32_t spec_len = 0; // adaptive DFlash2 draft length for the next round (0 = start at max)
         Tensor logits_slice; // batched plain-step logits column for this lane
         const Tensor* logits = nullptr;
     };
