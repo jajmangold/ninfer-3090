@@ -4,6 +4,9 @@
 #include "core/device.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/grouped_mma.cuh"
 #include "ops/softmax_attention/dense/causal_cache/bf16/tiled_mma.cuh"
+#include "ops/softmax_attention/dense/causal_cache/bf16/tiled_wmma.cuh"
+#include <cstdlib>
+#include <cstring>
 #include "ops/softmax_attention/dense/causal_cache/bf16/merge.cuh"
 #include <stdexcept>
 
@@ -81,6 +84,20 @@ void launch_bf16_kv_merge(const CausalAttentionOperands& p, Bf16KvCacheView<Writ
     CUDA_CHECK(cudaGetLastError());
 }
 
+// sm_70 builds: the Volta tensor-core (WMMA) tiled kernel instead of the emulated-MMA one.
+// NINFER_ATTN_WMMA=0 keeps the emulated kernel (for A/B runs). Read once.
+inline bool bf16_kv_wmma_enabled() {
+#if defined(NINFER_SM70)
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_ATTN_WMMA");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
 template <class Geometry, class Schedule, bool Quantized>
 void launch_bf16_kv_tiled_mma(const CausalAttentionOperands& p, Bf16KvReadView cache,
                               cudaStream_t stream) {
@@ -88,6 +105,18 @@ void launch_bf16_kv_tiled_mma(const CausalAttentionOperands& p, Bf16KvReadView c
     if (p.batch != 1)
         throw std::invalid_argument("BF16 tiled attention requires a complete single-row query");
     const auto launch = [&]<class Metadata>(Metadata metadata) {
+        if constexpr (bf16_kv_wmma_supported<Geometry, Schedule>) {
+            if (bf16_kv_wmma_enabled()) {
+                constexpr auto wkernel = bf16_kv_tiled_wmma_kernel<Geometry, Schedule, Quantized, Metadata>;
+                const int wbytes = bf16_kv_dynamic_shared<Bf16KvWmmaLayout<Geometry, Schedule>::kBytes, wkernel>();
+                const dim3 wgrid(div_up(p.width, Schedule::kQueryRows), Geometry::QHeads);
+                wkernel<<<wgrid, Schedule::kThreads, wbytes, stream>>>(
+                    p.q, cache.keys, cache.values, cache.k_codes, cache.v_codes, cache.k_scales, cache.v_scales,
+                    metadata, p.positions, p.scale, p.out, p.width);
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+        }
         constexpr auto kernel = bf16_kv_tiled_mma_kernel<Geometry, Schedule, Quantized, Metadata>;
         const int bytes =
             bf16_kv_dynamic_shared<bf16_kv_tiled_shared_bytes<Geometry, Schedule>, kernel>();
