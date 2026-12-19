@@ -6,7 +6,7 @@
 namespace ninfer::ops::detail {
 namespace {
 
-template <class G, Bf16KvInstance Instance, bool Quantized, bool Writable, class Input>
+template <class G, Bf16KvInstance Instance, int Quantized, bool Writable, class Input>
 void grouped(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache, Input input,
              const Bf16KvCausalPlan& plan, CausalPartialView partial, cudaStream_t stream) {
     using S           = typename Bf16KvInstanceTraits<Instance>::Schedule;
@@ -30,7 +30,7 @@ void grouped(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache, 
     }
 }
 
-template <class G, bool Quantized, bool Writable, class Input>
+template <class G, int Quantized, bool Writable, class Input>
 void grouped_instance(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache,
                       Input input, const Bf16KvCausalPlan& plan, CausalPartialView partial,
                       cudaStream_t stream) {
@@ -48,9 +48,9 @@ void grouped_instance(const CausalAttentionOperands& p, Bf16KvCacheView<Writable
 
 void tiled(const CausalAttentionOperands& p, Bf16KvReadView cache, const Bf16KvCausalPlan& plan,
            cudaStream_t stream) {
-    const bool quantized = cache.k_codes != nullptr;
+    const int bits = cache.quant_bits;
     const auto invoke = [&]<class G>() {
-        const auto launch = [&]<bool Quantized>() {
+        const auto launch = [&]<int Quantized>() {
             if (plan.instance == Bf16KvInstance::Tiled128)
                 launch_bf16_kv_tiled_mma<
                     G, typename Bf16KvInstanceTraits<Bf16KvInstance::Tiled128>::Schedule,
@@ -60,8 +60,9 @@ void tiled(const CausalAttentionOperands& p, Bf16KvReadView cache, const Bf16KvC
                     G, typename Bf16KvInstanceTraits<Bf16KvInstance::Tiled64>::Schedule,
                     Quantized>(p, cache, stream);
         };
-        if (quantized) launch.template operator()<true>();
-        else launch.template operator()<false>();
+        if (bits == 8) launch.template operator()<8>();
+        else if (bits == 4) launch.template operator()<4>();
+        else launch.template operator()<0>();
     };
     if (p.query_heads == 48)
         invoke.template operator()<CausalD128H48Kv8>();
@@ -82,8 +83,8 @@ void execute_grouped(const Tensor& q, Input input, const Tensor& positions, floa
     const auto p = make_causal_operands(q, positions, out, scale, plan.envelope.max_visible_keys);
     const auto view    = bf16_kv_cache_view<Input::writes_cache>(cache, valid, rows);
     const auto partial = storage.view();
-    const bool quantized = cache.storage == KvCacheStorage::Int8Group64;
-    const auto dispatch = [&]<bool Quantized>() {
+    const int bits = cache.storage == KvCacheStorage::Int8Group64 ? 8 : cache.storage == KvCacheStorage::Int4Group32 ? 4 : 0;
+    const auto dispatch = [&]<int Quantized>() {
         if (p.query_heads == 48)
             grouped_instance<CausalD128H48Kv8, Quantized>(p, view, input, plan, partial, stream);
         else if (p.query_heads == 24)
@@ -91,8 +92,9 @@ void execute_grouped(const Tensor& q, Input input, const Tensor& positions, floa
         else
             grouped_instance<CausalD256H16Kv2, Quantized>(p, view, input, plan, partial, stream);
     };
-    if (quantized) dispatch.template operator()<true>();
-    else dispatch.template operator()<false>();
+    if (bits == 8) dispatch.template operator()<8>();
+    else if (bits == 4) dispatch.template operator()<4>();
+    else dispatch.template operator()<0>();
 }
 } // namespace
 
@@ -173,6 +175,71 @@ void i8_kv_append_launch(const Tensor& k, const Tensor& v, const Tensor& positio
     CUDA_CHECK(cudaGetLastError());
 }
 
+// Int4Group32 append (D128/Hkv8): one warp per (token, kv-head) vector; lane l owns dims 4l..4l+3 (two packed bytes),
+// the group-32 amax reduction stays inside each 8-lane group. Symmetric codes in [-7, 7], low nibble = even dim.
+__global__ void i4_kv_append_kernel(const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
+                                    const std::int32_t* __restrict__ positions,
+                                    const std::int32_t* __restrict__ valid_columns,
+                                    const std::int32_t* __restrict__ tables,
+                                    const std::int32_t* __restrict__ table_rows, int table_stride, int width,
+                                    std::uint8_t* __restrict__ k_codes, std::uint8_t* __restrict__ v_codes,
+                                    __half* __restrict__ k_scales, __half* __restrict__ v_scales) {
+    constexpr int D = 128, KVH = 8;
+    const int lane  = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int vec   = blockIdx.x * (blockDim.x >> 5) + warp;
+    const int batch = blockIdx.y;
+    if (vec >= width * KVH) return;
+    const int token = vec / KVH, head = vec % KVH;
+    const int live  = valid_columns ? max(0, min(valid_columns[batch], width)) : width;
+    if (token >= live) return;
+    const int* table = tables + static_cast<std::int64_t>(table_rows[batch]) * table_stride;
+    const int pos    = positions[batch * width + token];
+    const int page   = table[pos >> kPagedKVPageShift];
+    const int slot   = pos & kPagedKVPageMask;
+    const int d0     = lane * 4;
+    const auto append_plane = [&](const __nv_bfloat16* src, std::uint8_t* codes, __half* scales) {
+        const __nv_bfloat16* base = src + d0 + D * (head + KVH * (batch * width + token));
+        float x[4];
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            x[j] = __bfloat162float(base[j]);
+            amax = fmaxf(amax, fabsf(x[j]));
+        }
+#pragma unroll
+        for (int off = 4; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const float inv = amax > 0.0f ? 7.0f / amax : 0.0f;
+        unsigned packed = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int code = max(-7, min(7, static_cast<int>(rintf(x[j] * inv))));
+            packed |= static_cast<unsigned>(code & 0xF) << (4 * j);
+        }
+        *reinterpret_cast<std::uint16_t*>(codes + paged_kv_element_offset<D / 2, KVH>(page, head, slot, d0 / 2)) =
+            static_cast<std::uint16_t>(packed);
+        if ((lane & 7) == 0) {
+            scales[paged_kv_element_offset<D / 32, KVH>(page, head, slot, lane >> 3)] = __float2half(amax * (1.0f / 7.0f));
+        }
+    };
+    append_plane(k, k_codes, k_scales);
+    append_plane(v, v_codes, v_scales);
+}
+
+void i4_kv_append_launch(const Tensor& k, const Tensor& v, const Tensor& positions, const Tensor& valid_columns,
+                         const Tensor& table_rows, PagedKVBatchLayerView cache, cudaStream_t stream) {
+    const int width = k.ne[2], batch = k.ne[3];
+    const dim3 grid((width * 8 + 3) / 4, batch);
+    i4_kv_append_kernel<<<grid, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(k.data), static_cast<const __nv_bfloat16*>(v.data),
+        static_cast<const std::int32_t*>(positions.data),
+        valid_columns.data ? static_cast<const std::int32_t*>(valid_columns.data) : nullptr,
+        static_cast<const std::int32_t*>(cache.block_tables.data), static_cast<const std::int32_t*>(table_rows.data),
+        cache.block_tables.ne[0], width, static_cast<std::uint8_t*>(cache.k_pages.data),
+        static_cast<std::uint8_t*>(cache.v_pages.data), static_cast<__half*>(cache.k_scale_pages.data),
+        static_cast<__half*>(cache.v_scale_pages.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void bf16_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               const Tensor& positions, const Tensor& valid_columns,
                               const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
@@ -181,10 +248,11 @@ void bf16_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     const cudaStream_t stream = execution.stream;
     const auto plan           = make_bf16_kv_causal_plan(q.ne[1], q.ne[2], q.ne[3], envelope,
                                                          execution.multiprocessor_count);
-    if (cache.storage == KvCacheStorage::Int8Group64) {
+    if (cache.storage == KvCacheStorage::Int8Group64 || cache.storage == KvCacheStorage::Int4Group32) {
         // Quantize-append first, then read back through the cached-input routes (their kernels
         // dequantize on stage). The grouped in-kernel append write is BF16-only.
-        i8_kv_append_launch(k, v, positions, valid_columns, table_rows, cache, stream);
+        if (cache.storage == KvCacheStorage::Int4Group32) { i4_kv_append_launch(k, v, positions, valid_columns, table_rows, cache, stream); }
+        else { i8_kv_append_launch(k, v, positions, valid_columns, table_rows, cache, stream); }
         if (!plan.grouped()) {
             tiled(make_causal_operands(q, positions, out, scale, envelope.max_visible_keys),
                   bf16_kv_cache_view<false>(cache, &valid_columns, &table_rows), plan, stream);

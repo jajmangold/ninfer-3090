@@ -1,5 +1,6 @@
 // Written for NInfer-3090. See dflash2.h.
 
+#include <cstdlib>
 #include "models/dflash2/release.h"
 
 #include "ninfer/ops/dspark_fp32.h"
@@ -88,8 +89,12 @@ Config parse_config(const std::string& config_json, const Target& target) {
     // target's positions at most.
     const bool full_attention = !flag(v, "use_sliding_window");
     if (full_attention && v.contains("sliding_window") && v.at("sliding_window").is_null()) {
-        c.sliding_window = std::min<std::uint32_t>(
-            dimension(v, "max_position_embeddings"), kFullAttentionWindowCap);
+        std::uint32_t cap = kFullAttentionWindowCap;
+        if (const char* e = std::getenv("NINFER_DFLASH2_WINDOW_CAP")) { // smaller rings: less memory per lane
+            const long n = std::strtol(e, nullptr, 10);
+            if (n >= 64 && n < static_cast<long>(cap)) { cap = static_cast<std::uint32_t>(n); }
+        }
+        c.sliding_window = std::min<std::uint32_t>(dimension(v, "max_position_embeddings"), cap);
     } else {
         c.sliding_window = dimension(v, "sliding_window");
     }

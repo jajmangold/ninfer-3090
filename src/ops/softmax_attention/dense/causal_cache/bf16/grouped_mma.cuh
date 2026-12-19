@@ -45,14 +45,16 @@ bf16_kv_load_grouped_tile(__nv_bfloat16* key_tile, __nv_bfloat16* value_tile,
 // Int8Group64 grouped-tile load: dequantize K and V tiles (see bf16_kv_stage_tile_i8). New keys
 // (key >= first_position) are never read here: the quantized route appends via the standalone
 // append kernel first and enters with a cached input, so every row comes from the cache planes.
-template <class G, class S>
+template <class G, class S, int Bits = 8>
 __device__ __forceinline__ void
 bf16_kv_load_grouped_tile_i8(__nv_bfloat16* key_tile, __nv_bfloat16* value_tile,
                              const std::int8_t* k_codes, const std::int8_t* v_codes,
                              const __half* k_scales, const __half* v_scales, int page, int head,
                              int begin, int end, int tid) {
     constexpr int D       = G::kHeadDim;
-    const auto cache_base = bf16_kv_cache_index<G>(page, head, 0, begin & kPagedKVPageMask);
+    constexpr int RowBytes = Bits == 4 ? D / 2 : D;
+    constexpr int Group    = Bits == 4 ? 32 : 64;
+    const auto cache_base  = paged_kv_element_offset<RowBytes, G::KVHeads>(page, head, begin & kPagedKVPageMask, 0);
 #pragma unroll 1
     for (int i = tid; i < S::kKeyRows * (D / 16); i += S::kThreads) {
         const int row = i / (D / 16), d = i % (D / 16) * 16, key = begin + row;
@@ -67,19 +69,24 @@ bf16_kv_load_grouped_tile_i8(__nv_bfloat16* key_tile, __nv_bfloat16* value_tile,
             store_vec(reinterpret_cast<int4*>(vd2), make_int4(0, 0, 0, 0));
         } else {
             const int slot = (begin + row) & kPagedKVPageMask;
-            const float ks = __half2float(k_scales[paged_kv_element_offset<D / 64, G::KVHeads>(
-                page, head, slot, d >> 6)]);
-            const float vs = __half2float(v_scales[paged_kv_element_offset<D / 64, G::KVHeads>(
-                page, head, slot, d >> 6)]);
-            i8_kv_dequant16(kd, kd2, k_codes + cache_base + row * D + d, ks);
-            i8_kv_dequant16(vd, vd2, v_codes + cache_base + row * D + d, vs);
+            const float ks = __half2float(k_scales[paged_kv_element_offset<D / Group, G::KVHeads>(
+                page, head, slot, d / Group)]);
+            const float vs = __half2float(v_scales[paged_kv_element_offset<D / Group, G::KVHeads>(
+                page, head, slot, d / Group)]);
+            if constexpr (Bits == 4) {
+                i4_kv_dequant16(kd, kd2, k_codes + cache_base + row * RowBytes + d / 2, ks);
+                i4_kv_dequant16(vd, vd2, v_codes + cache_base + row * RowBytes + d / 2, vs);
+            } else {
+                i8_kv_dequant16(kd, kd2, k_codes + cache_base + row * D + d, ks);
+                i8_kv_dequant16(vd, vd2, v_codes + cache_base + row * D + d, vs);
+            }
         }
     }
 }
 
 // Packed-query tiles and KV partitions are independent grid axes. Each KV row
 // has one append owner; all query CTAs read new rows from the immutable inputs.
-template <class G, class S, bool MultiBatch, bool Masked, bool Quantized, class Input>
+template <class G, class S, bool MultiBatch, bool Masked, int Quantized, class Input>
 __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
     void bf16_kv_grouped_mma_kernel(const __nv_bfloat16* q, Input input, const int* positions,
                                     typename Bf16KvCacheView<Input::writes_cache>::Key* cache_k,
@@ -209,7 +216,7 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
             __syncthreads();
         }
         if constexpr (Quantized) {
-            bf16_kv_load_grouped_tile_i8<G, S>(k_s, v_s, cache_k_i8, cache_v_i8, cache_k_scales,
+            bf16_kv_load_grouped_tile_i8<G, S, Quantized>(k_s, v_s, cache_k_i8, cache_v_i8, cache_k_scales,
                                                cache_v_scales,
                                                storage->pages[logical_page - page_window], head, k0,
                                                end, tid);

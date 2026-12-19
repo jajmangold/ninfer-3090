@@ -53,7 +53,7 @@ __device__ __forceinline__ uint4 bf16x8_to_half8_clamped(uint4 v) {
     return make_uint4(o[0], o[1], o[2], o[3]);
 }
 
-template <typename Geometry, class Schedule, bool Quantized, typename Metadata>
+template <typename Geometry, class Schedule, int Quantized, typename Metadata>
 __launch_bounds__(Schedule::kThreads, 1) __global__
     void bf16_kv_tiled_wmma_kernel(const __nv_bfloat16* __restrict__ q,
                                    const __nv_bfloat16* __restrict__ cache_k,
@@ -173,9 +173,11 @@ __launch_bounds__(Schedule::kThreads, 1) __global__
                 *reinterpret_cast<uint4*>(&v_s[key_l * LD + d]) = vv;
             }
         } else {
-            const std::int8_t* kblk = cache_k_i8 + paged_kv_element_offset<D, Geometry::KVHeads>(
+            constexpr int RowBytes = Quantized == 4 ? D / 2 : D;
+            constexpr int Group    = Quantized == 4 ? 32 : 64;
+            const std::int8_t* kblk = cache_k_i8 + paged_kv_element_offset<RowBytes, Geometry::KVHeads>(
                                                        physical_page, kv_head, k0 & kPagedKVPageMask, 0);
-            const std::int8_t* vblk = cache_v_i8 + paged_kv_element_offset<D, Geometry::KVHeads>(
+            const std::int8_t* vblk = cache_v_i8 + paged_kv_element_offset<RowBytes, Geometry::KVHeads>(
                                                        physical_page, kv_head, k0 & kPagedKVPageMask, 0);
             constexpr int VecI8 = D / 16;
             for (int chunk = tid; chunk < Bc * VecI8; chunk += Threads) {
@@ -184,15 +186,34 @@ __launch_bounds__(Schedule::kThreads, 1) __global__
                 uint4 k0v = make_uint4(0, 0, 0, 0), k1v = k0v, v0v = k0v, v1v = k0v;
                 if (k0 + key_l <= max_query_abs) {
                     const int slot  = (k0 + key_l) & kPagedKVPageMask;
-                    const auto sidx = paged_kv_element_offset<D / 64, Geometry::KVHeads>(physical_page, kv_head, slot, d >> 6);
+                    const auto sidx = paged_kv_element_offset<D / Group, Geometry::KVHeads>(physical_page, kv_head, slot, d / Group);
                     const float ks  = __half2float(cache_k_scales[sidx]);
                     const float vs  = __half2float(cache_v_scales[sidx]);
-                    const int4 kp   = *reinterpret_cast<const int4*>(&kblk[key_l * D + d]);
-                    const int4 vp   = *reinterpret_cast<const int4*>(&vblk[key_l * D + d]);
-                    const unsigned kw[4] = {static_cast<unsigned>(kp.x), static_cast<unsigned>(kp.y),
-                                            static_cast<unsigned>(kp.z), static_cast<unsigned>(kp.w)};
-                    const unsigned vw[4] = {static_cast<unsigned>(vp.x), static_cast<unsigned>(vp.y),
-                                            static_cast<unsigned>(vp.z), static_cast<unsigned>(vp.w)};
+                    unsigned kw[4], vw[4];
+                    if constexpr (Quantized == 4) {
+                        const uint2 kp = *reinterpret_cast<const uint2*>(&kblk[key_l * RowBytes + d / 2]);
+                        const uint2 vp = *reinterpret_cast<const uint2*>(&vblk[key_l * RowBytes + d / 2]);
+                        // widen the 16 nibbles to 16 int8 codes (byte i = code i)
+                        const auto widen = [](unsigned w, unsigned* out) {
+#pragma unroll
+                            for (int q = 0; q < 2; ++q) {
+                                unsigned r = 0;
+#pragma unroll
+                                for (int j = 0; j < 4; ++j) {
+                                    const unsigned nib = (w >> (4 * (4 * q + j))) & 0xFu;
+                                    r |= (static_cast<unsigned>(static_cast<int>(nib ^ 8u) - 8) & 0xFFu) << (8 * j);
+                                }
+                                out[q] = r;
+                            }
+                        };
+                        widen(kp.x, kw); widen(kp.y, kw + 2);
+                        widen(vp.x, vw); widen(vp.y, vw + 2);
+                    } else {
+                        const int4 kp = *reinterpret_cast<const int4*>(&kblk[key_l * D + d]);
+                        const int4 vp = *reinterpret_cast<const int4*>(&vblk[key_l * D + d]);
+                        kw[0] = kp.x; kw[1] = kp.y; kw[2] = kp.z; kw[3] = kp.w;
+                        vw[0] = vp.x; vw[1] = vp.y; vw[2] = vp.z; vw[3] = vp.w;
+                    }
                     unsigned ko[8], vo[8];
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {

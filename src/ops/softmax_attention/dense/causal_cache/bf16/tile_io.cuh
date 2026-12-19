@@ -78,7 +78,24 @@ __device__ __forceinline__ void i8_kv_dequant16(__nv_bfloat16* dst0, __nv_bfloat
     }
 }
 
-template <typename Geometry, class Schedule>
+// Int4Group32: 16 codes are 8 bytes (two per byte, low nibble = even dim, signed symmetric) over one group-32 scale.
+__device__ __forceinline__ void i4_kv_dequant16(__nv_bfloat16* dst0, __nv_bfloat16* dst1, const std::int8_t* codes,
+                                                float scale) {
+    const uint2 packed = *reinterpret_cast<const uint2*>(codes);
+    const unsigned words[2] = {packed.x, packed.y};
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        __nv_bfloat16 out[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned nib = (words[half] >> (4 * j)) & 0xFu;
+            out[j]             = __float2bfloat16_rn(static_cast<float>(static_cast<int>(nib ^ 8u) - 8) * scale);
+        }
+        store_vec(reinterpret_cast<int4*>(half == 0 ? dst0 : dst1), load_vec<int4>(out));
+    }
+}
+
+template <typename Geometry, class Schedule, int Bits = 8>
 __device__ __forceinline__ void bf16_kv_stage_tile_i8(__nv_bfloat16* dst, const std::int8_t* codes,
                                                       const __half* scales, int kv_head, int k0,
                                                       int max_query_abs, int physical_page, int tid) {
@@ -86,8 +103,10 @@ __device__ __forceinline__ void bf16_kv_stage_tile_i8(__nv_bfloat16* dst, const 
     constexpr int Bc        = Schedule::kKeyRows;
     constexpr int Threads   = Schedule::kThreads;
     constexpr int VecPerRow = D / 16; // 16 int8 codes per chunk
+    constexpr int RowBytes = Bits == 4 ? D / 2 : D;
+    constexpr int Group    = Bits == 4 ? 32 : 64;
     const std::int8_t* cache_block =
-        codes + paged_kv_element_offset<Geometry::kHeadDim, Geometry::KVHeads>(
+        codes + paged_kv_element_offset<RowBytes, Geometry::KVHeads>(
                     physical_page, kv_head, k0 & kPagedKVPageMask, 0);
 #pragma unroll
     for (int chunk = tid; chunk < Bc * VecPerRow; chunk += Threads) {
@@ -97,9 +116,10 @@ __device__ __forceinline__ void bf16_kv_stage_tile_i8(__nv_bfloat16* dst, const 
         __nv_bfloat16* p1 = &dst[key_l * D + causal_swizzle(key_l, d + 8)];
         if ((k0 + key_l) <= max_query_abs) {
             const int slot  = (k0 + key_l) & kPagedKVPageMask;
-            const float sc  = __half2float(scales[paged_kv_element_offset<D / 64, Geometry::KVHeads>(
-                physical_page, kv_head, slot, d >> 6)]);
-            i8_kv_dequant16(p0, p1, cache_block + key_l * D + d, sc);
+            const float sc  = __half2float(scales[paged_kv_element_offset<D / Group, Geometry::KVHeads>(
+                physical_page, kv_head, slot, d / Group)]);
+            if constexpr (Bits == 4) { i4_kv_dequant16(p0, p1, cache_block + key_l * RowBytes + d / 2, sc); }
+            else { i8_kv_dequant16(p0, p1, cache_block + key_l * D + d, sc); }
         } else {
             store_vec(reinterpret_cast<int4*>(p0), make_int4(0, 0, 0, 0));
             store_vec(reinterpret_cast<int4*>(p1), make_int4(0, 0, 0, 0));

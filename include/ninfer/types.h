@@ -76,6 +76,9 @@ enum class KvCacheStorage : std::uint8_t {
     // group-64 FP16 scale, paired with rk8v4's packed signed int4 group-32 value plane. Opt-in
     // through --kv-dtype rk4v4.
     RotatedLloyd4KeyInt4Value,
+    // Int4Group32 (this fork only, D128 Nanbeige): both planes signed symmetric int4 (two codes per byte) over
+    // group-32 FP16 scales; no rotation. Opt-in through --kv-dtype int4.
+    Int4Group32,
 };
 
 // A per-layer KV cache (--kv-dtype rk4v4x8,int8x8): the storage of each full-attention layer of the

@@ -81,7 +81,7 @@ std::uint32_t validate_cache(const PagedKVLayerView& cache, std::int32_t kv_head
         throw std::invalid_argument(std::string(op) + ": invalid KV cache geometry or storage");
     }
     if (cache.storage != KvCacheStorage::BFloat16 &&
-        cache.storage != KvCacheStorage::Int8Group64) {
+        (cache.storage != KvCacheStorage::Int8Group64 && cache.storage != KvCacheStorage::Int4Group32)) {
         throw std::invalid_argument(std::string(op) + ": unsupported KV cache storage");
     }
     if (cache.num_kv_heads != kv_heads || cache.head_dim != kHeadDim) {
@@ -129,7 +129,7 @@ std::uint32_t validate_batch_cache(const PagedKVBatchLayerView& cache, std::int3
         throw std::invalid_argument(std::string(op) + ": invalid KV cache geometry or storage");
     }
     if (cache.storage != KvCacheStorage::BFloat16 &&
-        cache.storage != KvCacheStorage::Int8Group64) {
+        (cache.storage != KvCacheStorage::Int8Group64 && cache.storage != KvCacheStorage::Int4Group32)) {
         throw std::invalid_argument(std::string(op) + ": unsupported KV cache storage");
     }
     if (cache.num_kv_heads != kv_heads || cache.head_dim != kHeadDim) {
@@ -304,7 +304,7 @@ std::size_t causal_gqa_attention_workspace_capacity_bytes(
     constexpr const char* op = "causal_gqa_attention workspace";
     require_causal_geometry(geometry, op);
     if (execution.multiprocessor_count <= 0 ||
-        (cache_storage != KvCacheStorage::BFloat16 && cache_storage != KvCacheStorage::Int8Group64) ||
+        (cache_storage != KvCacheStorage::BFloat16 && (cache_storage != KvCacheStorage::Int8Group64 && cache_storage != KvCacheStorage::Int4Group32)) ||
         batch_size <= 0 || batch_size > kMaximumBatchSize || min_tokens <= 0 ||
         max_tokens < min_tokens || (batch_size > 1 && max_tokens > kMaximumVerifyTokens) ||
         envelope.min_visible_keys == 0 || envelope.min_visible_keys > envelope.max_visible_keys ||

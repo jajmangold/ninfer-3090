@@ -70,6 +70,9 @@ struct PagedKVStorageLayout {
         // gate for D128 profiles (e.g. Nanbeige); kernel support is tracked separately per model.
         if (head_dim % 64 == 0) { return symmetric({DType::I8, head_dim, DType::FP16, head_dim / 64}); }
         break;
+    case KvCacheStorage::Int4Group32:
+        if (head_dim % 32 == 0) { return symmetric({DType::U8, head_dim / 2, DType::FP16, head_dim / 32}); }
+        break;
     case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
         // RotorQuant rk8v4 (this fork only): the key plane is the same rotated INT8 coding as
         // Int8Group64; the value plane packs two signed 4-bit codes per byte (U8, half the

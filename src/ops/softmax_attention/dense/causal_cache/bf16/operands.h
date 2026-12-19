@@ -21,6 +21,7 @@ struct Bf16KvCacheView {
     int table_stride;
     int head_dim;
     int kv_heads;
+    int quant_bits = 0; // 0: BF16 storage, 8: Int8Group64, 4: Int4Group32
 };
 
 using Bf16KvReadView = Bf16KvCacheView<false>;
@@ -31,16 +32,16 @@ Bf16KvCacheView<Writable> bf16_kv_cache_view(const PagedKVBatchLayerView& cache,
                                              const Tensor* rows  = nullptr) {
     return {static_cast<typename Bf16KvCacheView<Writable>::Key*>(cache.k_pages.data),
             static_cast<typename Bf16KvCacheView<Writable>::Value*>(cache.v_pages.data),
-            cache.storage == KvCacheStorage::Int8Group64
+            (cache.storage == KvCacheStorage::Int8Group64 || cache.storage == KvCacheStorage::Int4Group32)
                 ? static_cast<const std::int8_t*>(cache.k_pages.data)
                 : nullptr,
-            cache.storage == KvCacheStorage::Int8Group64
+            (cache.storage == KvCacheStorage::Int8Group64 || cache.storage == KvCacheStorage::Int4Group32)
                 ? static_cast<const std::int8_t*>(cache.v_pages.data)
                 : nullptr,
-            cache.storage == KvCacheStorage::Int8Group64
+            (cache.storage == KvCacheStorage::Int8Group64 || cache.storage == KvCacheStorage::Int4Group32)
                 ? static_cast<const __half*>(cache.k_scale_pages.data)
                 : nullptr,
-            cache.storage == KvCacheStorage::Int8Group64
+            (cache.storage == KvCacheStorage::Int8Group64 || cache.storage == KvCacheStorage::Int4Group32)
                 ? static_cast<const __half*>(cache.v_scale_pages.data)
                 : nullptr,
             static_cast<const std::int32_t*>(cache.block_tables.data),
@@ -48,7 +49,8 @@ Bf16KvCacheView<Writable> bf16_kv_cache_view(const PagedKVBatchLayerView& cache,
             rows ? static_cast<const std::int32_t*>(rows->data) : nullptr,
             cache.block_tables.ne[0],
             cache.head_dim,
-            cache.num_kv_heads};
+            cache.num_kv_heads,
+            cache.storage == KvCacheStorage::Int8Group64 ? 8 : cache.storage == KvCacheStorage::Int4Group32 ? 4 : 0};
 }
 
 } // namespace ninfer::ops::detail

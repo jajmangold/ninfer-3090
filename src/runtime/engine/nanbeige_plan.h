@@ -94,10 +94,11 @@ inline void validate_nanbeige_options(const EngineOptions& options) {
     note(options.vision_residency != defaults.vision_residency || options.vision_max_merged_tokens != defaults.vision_max_merged_tokens,
          "the vision options");
     note(options.kv_cache != KvCacheStorage::BFloat16 &&
-             options.kv_cache != KvCacheStorage::Int8Group64,
+             options.kv_cache != KvCacheStorage::Int8Group64 &&
+             options.kv_cache != KvCacheStorage::Int4Group32,
          "--kv-dtype");
-    note(options.kv_capacity.mode != KvCapacityMode::Explicit ||
-             (options.kv_capacity.explicit_tokens != options.max_context && options.max_concurrency <= 1),
+    note(options.kv_capacity.mode == KvCapacityMode::Explicit && options.max_concurrency <= 1 &&
+             options.kv_capacity.explicit_tokens != options.max_context,
          "--kv-capacity (the context is --max-context; with several lanes it sets a shared pool)");
     note(!options.use_cuda_graph, "--no-cuda-graph");
     note(options.prefill_schedule.layer_slices != 0, "--prefill-layer-slices");
@@ -158,7 +159,7 @@ inline NanbeigePlan plan_nanbeige_options(const EngineOptions& options) {
     plan.ngram_min_match    = options.speculative.ngram_min_match;
     plan.kv_storage         = options.kv_cache;
     if (options.max_concurrency > 1 && options.kv_capacity.mode == KvCapacityMode::Explicit &&
-        options.kv_capacity.explicit_tokens != 0 && options.kv_capacity.explicit_tokens != options.max_context) {
+        options.kv_capacity.explicit_tokens != 0) {
         plan.shared_kv_tokens = options.kv_capacity.explicit_tokens;
     }
     plan.dflash2_enabled    = options.speculative.backend == SpeculativeBackend::DFlash2 &&

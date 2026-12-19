@@ -10,7 +10,7 @@ namespace ninfer::ops::detail {
 
 // Online attention, one CTA per (query tile, query head), with
 // bottom-right causal alignment (query row i sees keys [0, base_pos + i]).
-template <typename Geometry, class Schedule, bool Quantized, typename Metadata>
+template <typename Geometry, class Schedule, int Quantized, typename Metadata>
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     void bf16_kv_tiled_mma_kernel(const __nv_bfloat16* __restrict__ q,
                                   const __nv_bfloat16* __restrict__ cache_k,
@@ -140,7 +140,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
                                                         int max_query_abs, int physical_page,
                                                         int tid) {
         if constexpr (Quantized) {
-            bf16_kv_stage_tile_i8<Geometry, Schedule>(dst, i8_src, scales, kv_head, k0,
+            bf16_kv_stage_tile_i8<Geometry, Schedule, Quantized>(dst, i8_src, scales, kv_head, k0,
                                                       max_query_abs, physical_page, tid);
         } else {
             bf16_kv_stage_tile<Geometry, Schedule>(dst, bf16_src, kv_head, k0, max_query_abs,

@@ -40,7 +40,7 @@ int bf16_kv_dynamic_shared() {
     return Bytes;
 }
 
-template <class G, class S, bool MultiBatch, bool Masked, bool Quantized, bool Writable, class Input>
+template <class G, class S, bool MultiBatch, bool Masked, int Quantized, bool Writable, class Input>
 void launch_bf16_kv_grouped_mma(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache,
                                 Input input, Bf16KvPartition partition, CausalPartialView partials,
                                 cudaStream_t stream) {
@@ -98,7 +98,7 @@ inline bool bf16_kv_wmma_enabled() {
 #endif
 }
 
-template <class Geometry, class Schedule, bool Quantized>
+template <class Geometry, class Schedule, int Quantized>
 void launch_bf16_kv_tiled_mma(const CausalAttentionOperands& p, Bf16KvReadView cache,
                               cudaStream_t stream) {
     validate_bf16_kv_operands<Geometry>(p, cache);
