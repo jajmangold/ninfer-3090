@@ -37,15 +37,15 @@ __host__ __device__ constexpr int mmq_scales_per_row() {
     return Format<F>::kSplitScale ? 2 * kMmqK / kSubValues : kMmqK / kSubValues;
 }
 
-template <QType F>
+template <QType F, int TOK = kMmqTokens>
 constexpr std::size_t mmq_shared_bytes() {
     const std::size_t main = static_cast<std::size_t>(kMmqRows) * kMmqStride +
                              static_cast<std::size_t>(kMmqRows) * mmq_scales_per_row<F>() * 4 +
-                             static_cast<std::size_t>(kMmqTokens) * kMmqStride +
-                             static_cast<std::size_t>(kMmqTokens) * (kMmqK / kSubValues) * 4 +
+                             static_cast<std::size_t>(TOK) * kMmqStride +
+                             static_cast<std::size_t>(TOK) * (kMmqK / kSubValues) * 4 +
                              (kNeedsIq3sGrid<F> ? 512 * 4 : 0) +
-                             (kAffine<F> ? static_cast<std::size_t>(kMmqRows + kMmqTokens) * (kMmqK / kSubValues) * 4 : 0);
-    const std::size_t epilogue = static_cast<std::size_t>(kMmqTokens) * kMmqOutStride * 4;
+                             (kAffine<F> ? static_cast<std::size_t>(kMmqRows + TOK) * (kMmqK / kSubValues) * 4 : 0);
+    const std::size_t epilogue = static_cast<std::size_t>(TOK) * kMmqOutStride * 4;
     return main > epilogue ? main : epilogue;
 }
 
@@ -67,21 +67,23 @@ __device__ __forceinline__ int mmq_dot16(int4 a, int4 b, int acc) {
 }
 #endif
 
-template <QType F, bool Residual>
-__global__ void __launch_bounds__(kMmqThreads, 2)
+// TOK tokens per CTA (32 or 64): 4 x (TOK / 32) warps of 32 rows x 32 tokens.
+template <QType F, bool Residual, int TOK>
+__global__ void __launch_bounds__(4 * TOK, TOK == 32 ? 4 : 2)
     ggml_mmq_kernel(const std::uint8_t* __restrict__ w, const std::int8_t* __restrict__ xq,
                     const float* __restrict__ xd, __nv_bfloat16* __restrict__ out, int n, int k,
                     int t_count, float* __restrict__ partial) {
     using Fmt              = Format<F>;
     constexpr int kScales  = mmq_scales_per_row<F>();
     constexpr int kSubTile = kMmqK / kSubValues;
+    constexpr int kThreads = 4 * TOK;
 
     extern __shared__ __align__(16) unsigned char smem[];
     auto* wq_s   = reinterpret_cast<std::int8_t*>(smem);
     auto* ws_s   = reinterpret_cast<float*>(wq_s + kMmqRows * kMmqStride);
     auto* xq_s   = reinterpret_cast<std::int8_t*>(ws_s + kMmqRows * kScales);
-    auto* xd_s   = reinterpret_cast<float*>(xq_s + kMmqTokens * kMmqStride);
-    auto* grid_s = reinterpret_cast<std::uint32_t*>(xd_s + kMmqTokens * kSubTile);
+    auto* xd_s   = reinterpret_cast<float*>(xq_s + TOK * kMmqStride);
+    auto* grid_s = reinterpret_cast<std::uint32_t*>(xd_s + TOK * kSubTile);
     auto* c_s    = reinterpret_cast<float*>(smem);
     // Affine formats only: offsets [row][sub] and activation sums [token][sub], after the grid.
     auto* wo_s = reinterpret_cast<float*>(grid_s + (kNeedsIq3sGrid<F> ? 512 : 0));
@@ -93,7 +95,7 @@ __global__ void __launch_bounds__(kMmqThreads, 2)
     const int wm   = warp & 3;  // rows wm * 32
     const int wn   = warp >> 2; // tokens wn * 32
     const int n0   = static_cast<int>(blockIdx.x) * kMmqRows;
-    const int t0   = static_cast<int>(blockIdx.y) * kMmqTokens;
+    const int t0   = static_cast<int>(blockIdx.y) * TOK;
     const int row_bytes = k / Fmt::kBlockValues * Fmt::kBlockBytes;
     const int x_subs    = k / kSubValues;
 
@@ -117,8 +119,8 @@ __global__ void __launch_bounds__(kMmqThreads, 2)
     for (int kt = kt_begin; kt < kt_end; ++kt) {
         // Weight tile: 128 rows x 4 sub-blocks, two per thread; four threads share a row.
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int item = tid + kMmqThreads * j;
+        for (int j = 0; j < 512 / kThreads; ++j) {
+            const int item = tid + kThreads * j;
             const int row  = item >> 2;
             const int sub  = item & 3;
             SubBlockOf<F> sb;
@@ -138,8 +140,8 @@ __global__ void __launch_bounds__(kMmqThreads, 2)
         // Activation tile: 64 tokens x 128 bytes; columns past T repeat the last one and are
         // never stored.
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int chunk = tid + kMmqThreads * j;
+        for (int j = 0; j < TOK * 8 / kThreads; ++j) {
+            const int chunk = tid + kThreads * j;
             const int tok   = chunk >> 3;
             const int part  = chunk & 7;
             const int tt    = min(t0 + tok, t_count - 1);
@@ -147,7 +149,7 @@ __global__ void __launch_bounds__(kMmqThreads, 2)
                 *reinterpret_cast<const int4*>(xq + static_cast<std::size_t>(tt) * k + kt * kMmqK +
                                                16 * part);
         }
-        {
+        if (tid < TOK * 4) {
             const int tok = tid >> 2;
             const int sub = tid & 3;
             const int tt  = min(t0 + tok, t_count - 1);
@@ -339,7 +341,7 @@ __global__ void __launch_bounds__(kMmqThreads, 2)
                 c_s[tok * kMmqOutStride + r] = acc[mt][nt][e];
             }
     __syncthreads();
-    for (int item = tid; item < kMmqTokens * (kMmqRows / 8); item += kMmqThreads) {
+    for (int item = tid; item < TOK * (kMmqRows / 8); item += kThreads) {
         const int tok = item / (kMmqRows / 8);
         const int r8  = (item % (kMmqRows / 8)) * 8;
         if (t0 + tok >= t_count) continue;
@@ -407,16 +409,16 @@ __global__ void ggml_mmq_reduce_kernel(const float* __restrict__ partial, __nv_b
     *dst = packed;
 }
 
-template <QType F, bool Residual>
-void launch_mmq_instance(const std::uint8_t* w, const std::int8_t* xq, const float* xd,
+template <QType F, bool Residual, int TOK>
+void launch_mmq_tok(const std::uint8_t* w, const std::int8_t* xq, const float* xd,
                          __nv_bfloat16* out, int n, int k, int t, float* partial, int splits,
                          cudaStream_t stream) {
-    constexpr std::size_t kShared = mmq_shared_bytes<F>();
+    constexpr std::size_t kShared = mmq_shared_bytes<F, TOK>();
     static_assert(kShared <= kMaxDynamicSharedBytes, "exceeds the target's per-block shared memory");
     const bool configured = cuda_device_value_once([] {
         if (kShared > 48 * 1024) {
             const cudaError_t error = cudaFuncSetAttribute(
-                ggml_mmq_kernel<F, Residual>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                ggml_mmq_kernel<F, Residual, TOK>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                 static_cast<int>(kShared));
             if (error != cudaSuccess) {
                 throw std::runtime_error(std::string("ggml mmq: shared memory opt-in: ") +
@@ -427,9 +429,9 @@ void launch_mmq_instance(const std::uint8_t* w, const std::int8_t* xq, const flo
     });
     (void)configured;
     const dim3 grid(static_cast<unsigned>(n / kMmqRows),
-                    static_cast<unsigned>((t + kMmqTokens - 1) / kMmqTokens),
+                    static_cast<unsigned>((t + TOK - 1) / TOK),
                     static_cast<unsigned>(splits));
-    ggml_mmq_kernel<F, Residual><<<grid, kMmqThreads, kShared, stream>>>(w, xq, xd, out, n, k, t,
+    ggml_mmq_kernel<F, Residual, TOK><<<grid, 4 * TOK, kShared, stream>>>(w, xq, xd, out, n, k, t,
                                                                          splits > 1 ? partial : nullptr);
     if (splits > 1) {
         const std::size_t elements = static_cast<std::size_t>(n) * t;
@@ -440,6 +442,18 @@ void launch_mmq_instance(const std::uint8_t* w, const std::int8_t* xq, const flo
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) {
         throw std::runtime_error(std::string("ggml mmq: launch: ") + cudaGetErrorString(error));
+    }
+}
+
+template <QType F, bool Residual>
+void launch_mmq_instance(const std::uint8_t* w, const std::int8_t* xq, const float* xd,
+                         __nv_bfloat16* out, int n, int k, int t, float* partial, int splits,
+                         cudaStream_t stream) {
+    // 32-token tiles when the call fits one: half the dp4a work of a 64-token tile at T <= 32.
+    if (t <= 32) {
+        launch_mmq_tok<F, Residual, 32>(w, xq, xd, out, n, k, t, partial, splits, stream);
+    } else {
+        launch_mmq_tok<F, Residual, 64>(w, xq, xd, out, n, k, t, partial, splits, stream);
     }
 }
 

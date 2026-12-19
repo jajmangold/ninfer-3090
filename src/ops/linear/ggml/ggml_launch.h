@@ -73,13 +73,15 @@ void ggml_mmq_launch(const std::uint8_t* w, const std::int8_t* xq, const float* 
                      bool residual, float* partial, std::int32_t splits, cudaStream_t stream);
 // `splits` > 1 divides K over that many CTA slices: `partial` (ggml_mmq_partial_bytes(n, t, splits)
 // device bytes, 16-byte aligned) holds their FP32 tiles and a reduce kernel sums them in slice order.
-// choose_splits: enough k slices to put about 520 CTAs in flight (the 128-row x 64-token tile leaves
-// most SMs idle at small T), at most 3 and never under four k tiles per slice. Tuned with Optuna on
-// IQ4_XS Nanbeige (T = 12..64, V100): beyond three slices the reduce traffic outweighs the occupancy.
-inline std::int32_t ggml_mmq_choose_splits(std::int32_t n, std::int32_t k, std::int32_t t) {
-    const std::int32_t ctas  = (n / 128) * ((t + 63) / 64);
+// choose_splits: enough k slices to put about 6.5 CTAs per SM in flight (the 128-row MMQ tile leaves most
+// SMs idle at small T), at most 3 and never under four k tiles per slice. Tuned with Optuna on IQ4_XS
+// Nanbeige (T = 12..64, 80-SM V100): beyond three slices the reduce traffic outweighs the occupancy.
+inline std::int32_t ggml_mmq_choose_splits(std::int32_t n, std::int32_t k, std::int32_t t, std::int32_t sms) {
+    const std::int32_t tok   = t <= 32 ? 32 : 64;
+    const std::int32_t ctas  = (n / 128) * ((t + tok - 1) / tok);
     const std::int32_t tiles = k / 128;
-    std::int32_t splits      = (520 + ctas - 1) / ctas;
+    const std::int32_t want  = sms * 13 / 2;
+    std::int32_t splits      = (want + ctas - 1) / ctas;
     splits                   = splits > tiles / 4 ? tiles / 4 : splits;
     return splits < 1 ? 1 : (splits > 3 ? 3 : splits);
 }

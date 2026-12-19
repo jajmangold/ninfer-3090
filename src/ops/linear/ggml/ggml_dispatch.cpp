@@ -76,6 +76,18 @@ bool staged_route_enabled() {
 #endif
 }
 
+// SMs of the current device (cached per device id).
+std::int32_t device_sm_count() {
+    static std::int32_t cache[64] = {};
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) { return 80; }
+    if (cache[device] == 0) {
+        int sms = 0;
+        cache[device] = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess && sms > 0 ? sms : 80;
+    }
+    return cache[device];
+}
+
 template <QType F>
 void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool decode_mma, WorkspaceArena* workspace,
          cudaStream_t stream) {
@@ -150,7 +162,7 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
     ggml_quantize_q8_1_launch(xb, w.k, t, scratch.codes, scratch.scales, stream);
     // Split K when the grid would leave most SMs idle; the FP32 partial slices come from the same
     // workspace (no room: the unsplit kernel).
-    std::int32_t splits = ggml_mmq_choose_splits(w.n, w.k, t);
+    std::int32_t splits = ggml_mmq_choose_splits(w.n, w.k, t, device_sm_count());
     float* partial      = nullptr;
     if (splits > 1) {
         const std::size_t bytes = ggml_mmq_partial_bytes(w.n, t, splits);
