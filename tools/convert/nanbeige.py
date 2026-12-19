@@ -13,9 +13,11 @@ from pathlib import Path
 import struct
 from typing import Mapping
 
+import torch
+
 from .model import Model, Parameter
 from .resources import load_resources
-from .sources.logical import LogicalSource, select_rows, transpose_source
+from .sources.logical import LogicalSource, gather_source, select_rows, transpose_source
 from .sources.safetensors import SafetensorsSource, tensor_source
 from .sources.compressed_tensors import matrix_source
 
@@ -311,6 +313,17 @@ def text_config_gguf(metadata) -> dict:
     return text_config(raw, mtp=False)
 
 
+def rope_row_order(heads: int, head_dim: int) -> list[int]:
+    """Source rows (of a llama.cpp Q/K matrix) that give the Hugging Face row order.
+
+    llama.cpp stores each head's rows in interleaved-pair order: row 2j is HF row j and row 2j+1 is
+    HF row j + head_dim/2. Output row ``h*head_dim + t*half + j`` therefore reads source row
+    ``h*head_dim + 2*j + t``.
+    """
+    half = head_dim // 2
+    return [h * head_dim + 2 * j + t for h in range(heads) for t in (0, 1) for j in range(half)]
+
+
 def build_model_gguf(base, *, resource_overrides=None) -> Model:
     """Nanbeige from its GGUF (NB-018): GGUF tensor names, config from ``nanbeige.*`` metadata.
 
@@ -339,8 +352,17 @@ def build_model_gguf(base, *, resource_overrides=None) -> Model:
     )
     from .sources.gguf import tensor_source as gguf_tensor_source
 
-    def add(name, gguf_name, shape, inputs=()):
+    def add(name, gguf_name, shape, inputs=(), rope_heads=0):
         source = gguf_tensor_source(base, gguf_name, shape=tuple(shape))
+        if rope_heads:
+            # llama.cpp stores the Q/K rows of each head in interleaved-pair order (row 2j is
+            # HF row j, row 2j+1 is HF row j + head_dim/2) for its NORM rope; this runtime applies
+            # the half-split (NeoX) rope the Hugging Face weights are laid out for, so the rows
+            # are restored to HF order. A row gather: encoded block rows move whole.
+            order = rope_row_order(rope_heads, config["head_dim"])
+            source = gather_source(gguf_tensor_source(base, gguf_name, shape=tuple(shape)), torch.tensor(order))
+            if tuple(source.shape) != tuple(shape):
+                raise ValueError(f"{gguf_name}: gathered shape {tuple(source.shape)} != {tuple(shape)}")
         model.add(
             Parameter(
                 name,
@@ -366,16 +388,17 @@ def build_model_gguf(base, *, resource_overrides=None) -> Model:
     for i in range(config["num_hidden_layers"]):
         prefix, src = f"text/layers/{i}/", f"blk.{i}."
         add(prefix + "input_norm", src + "attn_norm.weight", (h,))
-        for role, gguf_name, n in (
-            ("query", "attn_q", q),
-            ("key", "attn_k", kv),
-            ("value", "attn_v", kv),
+        for role, gguf_name, n, rope_heads in (
+            ("query", "attn_q", q, config["num_attention_heads"]),
+            ("key", "attn_k", kv, config["num_key_value_heads"]),
+            ("value", "attn_v", kv, 0),
         ):
             add(
                 prefix + "attention/" + role,
                 f"{src}{gguf_name}.weight",
                 (n, h),
                 inputs=(prefix + "mixer_input",),
+                rope_heads=rope_heads,
             )
         add(
             prefix + "attention/output",
