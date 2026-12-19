@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 
+
 namespace ninfer::models::nanbeige {
 
 namespace {
@@ -601,16 +602,15 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                 forward_.rewind_slot(0, static_cast<std::int32_t>(work.pos));
             }
         } else if (!spec.empty()) {
-            std::uint32_t width = 0;
-            for (const Work* work : spec) { width = std::max(width, static_cast<std::uint32_t>(work->verify.size())); }
-            std::vector<std::vector<std::int32_t>> padded(spec.size());
             std::vector<Forward::BatchedRun> runs;
             runs.reserve(spec.size());
+            std::vector<std::size_t> col0(spec.size(), 0);
+            std::size_t cols = 0;
             for (std::size_t si = 0; si < spec.size(); ++si) {
                 Work& work = *spec[si];
-                padded[si] = work.verify;
-                while (padded[si].size() < width) { padded[si].push_back(padded[si].back()); }
-                runs.push_back(Forward::BatchedRun{std::span<const std::int32_t>(padded[si]),
+                col0[si]   = cols;
+                cols += work.verify.size();
+                runs.push_back(Forward::BatchedRun{std::span<const std::int32_t>(work.verify),
                                                    static_cast<std::int32_t>(work.pos), work.st->slot});
             }
             const Tensor& all = forward_.run_batched(runs, true);
@@ -619,8 +619,8 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                 Work& work = *spec[si];
                 LaneState& st = *work.st;
                 cur_ = &st;
-                Tensor slice(static_cast<char*>(all.data) + static_cast<std::size_t>(si) * width * vocab * 4,
-                             DType::FP32, {vocab, static_cast<std::int32_t>(width)});
+                Tensor slice(static_cast<char*>(all.data) + col0[si] * static_cast<std::size_t>(vocab) * 4,
+                             DType::FP32, {vocab, static_cast<std::int32_t>(work.verify.size())});
                 const VerifyOutcome outcome = verify_round(slice, work.verify.size(), work.drafts);
                 const std::uint32_t accepted = outcome.accepted;
                 if (outcome.finite && outcome.bonus_finite) {

@@ -96,9 +96,8 @@ public:
         std::uint32_t slot = 0;
     };
 
-    // Batched run (NB-026): every sequence's tokens (uniform width W = tokens.size() of each, all
-    // equal) through one shared-projection pass; KV appends/attention/taps stay per sequence in
-    // their slots. all_logits: returns FP32 [vocab, nseq * W] (sequence s at columns [s*W,(s+1)*W));
+    // Batched run (NB-026): every sequence's tokens (ragged widths allowed) through one shared-projection pass; KV appends/attention/taps stay per sequence in
+    // their slots. all_logits: returns FP32 [vocab, nseq * W] (sequence s at the cumulative column offset of the widths before it);
     // otherwise FP32 [vocab, nseq] with each sequence's last-position logits. Eager (no graphs).
     const Tensor& run_batched(std::span<const BatchedRun> runs, bool all_logits);
 

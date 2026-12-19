@@ -949,8 +949,15 @@ const Tensor& Forward::run_batched(std::span<const BatchedRun> runs, bool all_lo
     if (runs.empty()) {
         throw std::invalid_argument("nanbeige forward: batched run with no sequences");
     }
-    const std::int32_t W = static_cast<std::int32_t>(runs[0].tokens.size());
     const std::uint32_t nseq = static_cast<std::uint32_t>(runs.size());
+    // Ragged widths: sequence si owns columns [offs[si], offs[si] + width_of(si)).
+    std::vector<std::int32_t> offs(nseq + 1, 0);
+    std::int32_t W = 0; // widest sequence
+    for (std::uint32_t si = 0; si < nseq; ++si) {
+        const std::int32_t wi = static_cast<std::int32_t>(runs[si].tokens.size());
+        offs[si + 1] = offs[si] + wi;
+        W = std::max(W, wi);
+    }
     const std::uint32_t n_slots = static_cast<std::uint32_t>(impl.slot_positions.size());
     if (W < 1 || W > kMaxMultiLogitsColumns) {
         throw std::invalid_argument("nanbeige forward: batched width outside [1, multi-logits cap]");
@@ -958,7 +965,10 @@ const Tensor& Forward::run_batched(std::span<const BatchedRun> runs, bool all_lo
     if (nseq > n_slots) {
         throw std::invalid_argument("nanbeige forward: batched run exceeds the slot count");
     }
-    const std::int32_t total = W * static_cast<std::int32_t>(nseq);
+    const std::int32_t total = offs[nseq];
+    if (total < 1 || (all_logits && total > static_cast<std::int32_t>(n_slots) * kMaxMultiLogitsColumns)) {
+        throw std::invalid_argument("nanbeige forward: batched width outside [1, multi-logits cap]");
+    }
     const std::size_t cap_cols = static_cast<std::size_t>(n_slots) * kMaxMultiLogitsColumns;
     if (impl.ids_b.bytes == 0) {
         impl.ids_b = DeviceBuffer(cap_cols * 4);
@@ -988,20 +998,21 @@ const Tensor& Forward::run_batched(std::span<const BatchedRun> runs, bool all_lo
     std::vector<std::int32_t> valid_host(n_slots, 0);
     for (std::uint32_t si = 0; si < nseq; ++si) {
         const BatchedRun& run = runs[si];
-        if (static_cast<std::int32_t>(run.tokens.size()) != W || run.slot >= n_slots) {
-            throw std::invalid_argument("nanbeige forward: batched runs must share one width and valid slots");
+        const std::int32_t Wi = static_cast<std::int32_t>(run.tokens.size());
+        if (Wi < 1 || run.slot >= n_slots) {
+            throw std::invalid_argument("nanbeige forward: batched runs need at least one token and valid slots");
         }
         if (run.start != 0 && run.start != impl.slot_positions[run.slot]) {
             throw std::invalid_argument("nanbeige forward: batched run start is not the slot frontier");
         }
-        if (static_cast<std::int64_t>(run.start) + W > impl.limits.max_context) {
+        if (static_cast<std::int64_t>(run.start) + Wi > impl.limits.max_context) {
             throw std::invalid_argument("nanbeige forward: batched run exceeds the context");
         }
-        for (std::int32_t i = 0; i < W; ++i) {
-            ids_host[static_cast<std::size_t>(si) * W + i] = run.tokens[static_cast<std::size_t>(i)];
-            positions_host[static_cast<std::size_t>(si) * W + i] = run.start + i;
+        for (std::int32_t i = 0; i < Wi; ++i) {
+            ids_host[static_cast<std::size_t>(offs[si]) + i] = run.tokens[static_cast<std::size_t>(i)];
+            positions_host[static_cast<std::size_t>(offs[si]) + i] = run.start + i;
         }
-        valid_host[run.slot] = run.start + W;
+        valid_host[run.slot] = run.start + Wi;
     }
     impl.ids_b.copy_from_host(ids_host.data(), ids_host.size() * 4);
     impl.positions_b.copy_from_host(positions_host.data(), positions_host.size() * 4);
@@ -1040,16 +1051,17 @@ const Tensor& Forward::run_batched(std::span<const BatchedRun> runs, bool all_lo
         // Attention (and its KV append) stays per sequence, in the sequence's slot.
         for (std::uint32_t si = 0; si < nseq; ++si) {
             const BatchedRun& run = runs[si];
-            const std::size_t off = static_cast<std::size_t>(si) * W;
+            const std::int32_t Wi = static_cast<std::int32_t>(run.tokens.size());
+            const std::size_t off = static_cast<std::size_t>(offs[si]);
             auto col_slice = [&](const Tensor& t, std::int32_t rows) {
                 return Tensor(static_cast<char*>(t.data) + off * static_cast<std::size_t>(rows) * 2, DType::BF16,
-                              {t.ne[0], t.ne[1], W});
+                              {t.ne[0], t.ne[1], Wi});
             };
             Tensor qq_s = col_slice(qq, q), kk_s = col_slice(kk, kv), vv_s = col_slice(vv, kv);
             Tensor out_s = col_slice(attn_out, q);
-            Tensor pos_s(static_cast<char*>(positions_tensor.data) + off * 4, DType::I32, {W});
+            Tensor pos_s(static_cast<char*>(positions_tensor.data) + off * 4, DType::I32, {Wi});
             Tensor valid_s(static_cast<char*>(impl.valid_b.p) + run.slot * 4, DType::I32, {1});
-            const ops::CausalAttentionExecutionEnvelope envelope{1, static_cast<std::uint32_t>(run.start + W)};
+            const ops::CausalAttentionExecutionEnvelope envelope{1, static_cast<std::uint32_t>(run.start + Wi)};
             ops::causal_gqa_attention(qq_s, kk_s, vv_s, pos_s, valid_s,
                                       Tensor(impl.kv_table_rows_buffer.p, DType::I32, {1}), geometry, scale,
                                       impl.slot_visits[run.slot][v].batch_view, envelope, impl.workspace, out_s, execution);
@@ -1134,9 +1146,10 @@ const Tensor& Forward::run_batched(std::span<const BatchedRun> runs, bool all_lo
             for (std::size_t ti = 0; ti < impl.options_tap_visits.size(); ++ti) {
                 if (impl.options_tap_visits[ti] == v) {
                     for (std::uint32_t si = 0; si < nseq; ++si) {
-                        const std::size_t off = static_cast<std::size_t>(si) * W;
-                        Tensor src(static_cast<char*>(hidden.data) + off * static_cast<std::size_t>(H) * 2, DType::BF16, {H, W});
-                        Tensor dst(impl.slot_tap_buffers[runs[si].slot][ti].p, DType::FP32, {H, W});
+                        const std::int32_t Wi = static_cast<std::int32_t>(runs[si].tokens.size());
+                        const std::size_t off = static_cast<std::size_t>(offs[si]);
+                        Tensor src(static_cast<char*>(hidden.data) + off * static_cast<std::size_t>(H) * 2, DType::BF16, {H, Wi});
+                        Tensor dst(impl.slot_tap_buffers[runs[si].slot][ti].p, DType::FP32, {H, Wi});
                         ops::cast_bf16_to_fp32(src, dst, stream);
                     }
                 }
@@ -1161,7 +1174,7 @@ const Tensor& Forward::run_batched(std::span<const BatchedRun> runs, bool all_lo
         impl.logits_b_multi_view = Tensor(impl.logits_b_multi.p, DType::FP32, {vocab, total});
     } else {
         for (std::uint32_t si = 0; si < nseq; ++si) {
-            const std::size_t last_off = (static_cast<std::size_t>(si) + 1) * W - 1;
+            const std::size_t last_off = static_cast<std::size_t>(offs[si + 1]) - 1;
             Tensor hidden_last(static_cast<char*>(hidden.data) + last_off * static_cast<std::size_t>(H) * 2, DType::BF16, {H, 1});
             Tensor out_col(static_cast<char*>(impl.logits_b_last.p) + static_cast<std::size_t>(runs[si].slot) * vocab * 4, DType::FP32, {vocab, 1});
             if (head_weight.layout == QuantLayout::GgmlBlocks) {
@@ -1177,8 +1190,9 @@ const Tensor& Forward::run_batched(std::span<const BatchedRun> runs, bool all_lo
     }
 
     for (std::uint32_t si = 0; si < nseq; ++si) {
-        impl.slot_positions[runs[si].slot] = runs[si].start + W;
-        impl.tap_widths[runs[si].slot] = W;
+        const std::int32_t Wi = static_cast<std::int32_t>(runs[si].tokens.size());
+        impl.slot_positions[runs[si].slot] = runs[si].start + Wi;
+        impl.tap_widths[runs[si].slot] = Wi;
     }
     return all_logits ? impl.logits_b_multi_view : impl.logits_b_last_view;
 }
