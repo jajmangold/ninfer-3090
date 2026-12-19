@@ -406,6 +406,12 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
         failures += test::verify_reduction(label + " T=" + std::to_string(t), got, ref,
                                            kGgmlQ81Criterion);
         if (!emulated.empty()) {
+            // Widths 9..kGgmlChunkedMaxTokens of the non-Q8_0 formats run as chunks of the decode GEMV on sm_70 (column
+            // identity with T=1 is checked below), not the wide MMQ route this emulation models.
+            if (format != QType::GGML_Q8_0 && t > ops::detail::kGgmlDecodeMaxTokens &&
+                t <= ops::detail::kGgmlChunkedMaxTokens) {
+                continue;
+            }
             const auto& route = emulated[t <= ops::detail::kGgmlDecodeMaxTokens ? 0 : 1];
             std::size_t differ = 0;
             for (std::size_t i = 0; i < got_bits.size(); ++i) differ += got_bits[i] != route[i];
@@ -440,7 +446,8 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
         // Q8_0 where sm_70's tensor-core route covers K (ggml_q8_hmma.cuh): every width up to 16.
         const std::int32_t columns = format == QType::GGML_Q8_0 && ops::detail::ggml_q8_hmma_covers(k)
                                          ? ops::detail::kGgmlQ8HmmaMaxTokens
-                                         : ops::detail::kGgmlDecodeMaxTokens;
+                                         : format != QType::GGML_Q8_0 ? ops::detail::kGgmlChunkedMaxTokens
+                                                                      : ops::detail::kGgmlDecodeMaxTokens;
         std::vector<std::vector<std::uint16_t>> single;
         for (std::int32_t c = 0; c < columns; ++c) single.push_back(one_column(c, 1));
         for (std::int32_t t = 2; t <= columns; ++t) {
@@ -484,6 +491,10 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
         if (t <= ops::detail::kGgmlDecodeMaxTokens) {
             for (std::size_t i = 0; i < bits.size(); ++i) differ += bits[i] != mma_emulated[i];
             if (differ != 0) { std::cerr << what << ": " << differ << " outputs differ from the host emulation\n"; }
+        } else if (t <= ops::detail::kGgmlQ8HmmaMaxTokens) {
+            // AllowA8 runs these widths as chunks of the decode GEMV (or the IQ4_XS tensor-core route), whose
+            // columns are the T=1 GEMV's; the decode-MMA policy takes the wide MMQ route. Different (both
+            // verified against the oracle above); the column identity is checked by iq4_hmma_column_identity.
         } else {
             const auto wide = run(LinearPolicy::AllowA8, t);
             for (std::size_t i = 0; i < bits.size(); ++i) differ += bits[i] != wide[i];
@@ -1016,7 +1027,7 @@ int iq4_hmma_column_identity(QType format_filter, std::int32_t n_filter, std::in
         DeviceBuffer d_out(static_cast<std::size_t>(n) * 16 * 2);
         const Weight aligned = device_weight(QType::GGML_IQ4_XS, n, k, storage);
         Weight misaligned    = aligned;
-        misaligned.payload   = static_cast<std::byte*>(storage.p) + 2;
+        misaligned.payload   = static_cast<std::byte*>(storage.p) + 8; // IQ4_XS-valid (8-byte) but not 16-byte aligned: the tensor-core route must fall back
         misaligned.qdata     = misaligned.payload;
         const auto run = [&](const Weight& w, std::int32_t first, std::int32_t t) {
             const std::size_t capacity =
@@ -1028,10 +1039,10 @@ int iq4_hmma_column_identity(QType format_filter, std::int32_t n_filter, std::in
             cuda_check(cudaDeviceSynchronize(), "iq4_hmma column identity");
             return download_bf16(d_out.p, static_cast<std::size_t>(n) * t);
         };
-        const auto check = [&](const Weight& w, const char* what) {
+        const auto check = [&](const Weight& w, const char* what, std::initializer_list<std::int32_t> widths) {
             std::vector<std::vector<std::uint16_t>> single;
             for (std::int32_t c = 0; c < 16; ++c) single.push_back(run(w, c, 1));
-            for (const std::int32_t t : {8, 9, 12, 16}) {
+            for (const std::int32_t t : widths) {
                 const auto wide = run(w, 0, t);
                 for (std::int32_t c = 0; c < t; ++c) {
                     if (!std::equal(single[c].begin(), single[c].end(),
@@ -1049,9 +1060,10 @@ int iq4_hmma_column_identity(QType format_filter, std::int32_t n_filter, std::in
             std::cout << label << ": SKIP iq4_hmma column identity (tensor-core route not built/enabled)\n";
             continue;
         }
-        check(aligned, "T-column");
-        check(misaligned, "misaligned fallback");
-        std::cout << label << " iq4_hmma: T={8,9,12,16} columns bit-identical to T=1 (aligned and misaligned)\n";
+        check(aligned, "T-column", {8, 9, 12, 16});
+        // Misaligned weights leave the tensor-core route: chunks of the decode GEMV (exact) to T=12, the MMQ route above.
+        check(misaligned, "misaligned fallback", {8, 9, 12});
+        std::cout << label << " iq4_hmma: T={8,9,12,16} columns bit-identical to T=1 (aligned; misaligned to T=12)\n";
     }
     return failures;
 }
