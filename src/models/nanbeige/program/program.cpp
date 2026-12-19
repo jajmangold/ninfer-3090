@@ -30,6 +30,22 @@ double seconds_between(std::chrono::steady_clock::time_point a, std::chrono::ste
     return std::chrono::duration<double>(b - a).count();
 }
 
+// NINFER_NB_ROUND_TIMING=1: host-side phase totals of the speculative rounds (draft, verify forward, drafter commit),
+// printed to stderr at exit. The phases are separated by stream syncs, so it slows the rounds slightly.
+struct RoundTimers {
+    bool on = std::getenv("NINFER_NB_ROUND_TIMING") != nullptr;
+    double draft = 0, verify = 0, argmax = 0, commit = 0;
+    std::uint64_t rounds = 0, rows = 0;
+    static RoundTimers& get() { static RoundTimers t; return t; }
+    ~RoundTimers() {
+        if (on && rounds != 0) {
+            std::fprintf(stderr, "ROUND_TIMING rounds=%llu rows/round=%.2f draft=%.2f ms forward-launch=%.2f ms argmax+sync=%.2f ms commit=%.2f ms (per round)\n",
+                         static_cast<unsigned long long>(rounds), double(rows) / double(rounds), draft / rounds * 1e3, verify / rounds * 1e3, argmax / rounds * 1e3,
+                         commit / rounds * 1e3);
+        }
+    }
+};
+
 std::uint64_t elapsed_ns(std::chrono::steady_clock::time_point since) {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - since).count());
 }
@@ -519,8 +535,10 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                                                static_cast<std::uint32_t>(Forward::kMaxMultiLogitsColumns) - 1});
                 if (adaptive_draft_length() && st.spec_len > 0) { kmax = std::min(kmax, st.spec_len); }
                 if (kmax > 0) {
+                    const auto t0 = Clock::now();
                     work.drafts = st.drafter->draft(std::span<const TokenId>(st.lane.history),
                                                     static_cast<std::int32_t>(kmax));
+                    RoundTimers::get().draft += seconds_between(t0, Clock::now());
                 }
                 work.dflash = true;
             }
@@ -560,8 +578,14 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
         if (spec.size() == 1 && spec[0]->st->slot == 0 && lanes_.size() == 1) {
             // Single-lane fast path (NB-025): graphed all-positions forward, no padding.
             Work& work = *spec[0];
+            const auto tv0 = Clock::now();
             const Tensor& all = forward_.run_all_logits(work.verify, static_cast<std::int32_t>(work.pos));
+            const auto tv1 = Clock::now();
             const VerifyOutcome outcome = verify_round(all, work.verify.size(), work.drafts);
+            RoundTimers::get().verify += seconds_between(tv0, tv1);
+            RoundTimers::get().argmax += seconds_between(tv1, Clock::now());
+            RoundTimers::get().rows += work.verify.size();
+            ++RoundTimers::get().rounds;
             cur_ = work.st;
             if (outcome.finite && outcome.bonus_finite) {
                 const std::uint32_t accepted = outcome.accepted;
@@ -571,12 +595,14 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                     return checkpoint.position > frontier;
                 });
                 if (work.dflash) {
+                    const auto tc0 = Clock::now();
                     std::vector<std::int32_t> ext_history = work.st->lane.history;
                     ext_history.insert(ext_history.end(), work.drafts.begin(),
                                        work.drafts.begin() + static_cast<std::ptrdiff_t>(accepted));
                     work.st->drafter->commit(ext_history, static_cast<std::int64_t>(work.pos),
                                              static_cast<std::int32_t>(work.verify.size()),
                                              static_cast<std::int32_t>(accepted + 1));
+                    RoundTimers::get().commit += seconds_between(tc0, Clock::now());
                 }
                 work.st->held.push_back(work.st->lane.history.back());
                 work.st->held.insert(work.st->held.end(), work.drafts.begin(),
@@ -617,7 +643,12 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                 runs.push_back(Forward::BatchedRun{std::span<const std::int32_t>(work.verify),
                                                    static_cast<std::int32_t>(work.pos), work.st->slot});
             }
+            const auto tv0 = Clock::now();
             const Tensor& all = forward_.run_batched(runs, true);
+            if (RoundTimers::get().on) { cuda_ok(cudaStreamSynchronize(device_.stream), "timing"); }
+            RoundTimers::get().verify += seconds_between(tv0, Clock::now());
+            RoundTimers::get().rows += cols;
+            ++RoundTimers::get().rounds;
             const std::int32_t vocab = all.ne[0];
             for (std::size_t si = 0; si < spec.size(); ++si) {
                 Work& work = *spec[si];
@@ -634,12 +665,15 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                         return checkpoint.position > frontier;
                     });
                     if (work.dflash) {
+                        const auto tc0 = Clock::now();
                         std::vector<std::int32_t> ext_history = st.lane.history;
                         ext_history.insert(ext_history.end(), work.drafts.begin(),
                                            work.drafts.begin() + static_cast<std::ptrdiff_t>(accepted));
                         st.drafter->commit(ext_history, static_cast<std::int64_t>(work.pos),
                                            static_cast<std::int32_t>(work.verify.size()),
                                            static_cast<std::int32_t>(accepted + 1));
+                        if (RoundTimers::get().on) { cuda_ok(cudaStreamSynchronize(device_.stream), "timing"); }
+                        RoundTimers::get().commit += seconds_between(tc0, Clock::now());
                     }
                     st.held.push_back(st.lane.history.back());
                     st.held.insert(st.held.end(), work.drafts.begin(),
