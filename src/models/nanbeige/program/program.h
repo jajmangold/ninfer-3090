@@ -284,6 +284,9 @@ struct ProgramOptions {
     std::uint32_t prefill_chunk = 512;
     // The public vocabulary: sampled tokens and grammar masks cover [0, token_domain).
     std::uint32_t token_domain = 0;
+    // The tokenizer's vocabulary size, which sets the grammar mask's word count (ceil(n / 32)); it is
+    // smaller than the padded model vocabulary. 0 means token_domain.
+    std::uint32_t grammar_vocab = 0;
     // N-gram copy drafting (NB-014): drafts per speculative round, 0 disables. Greedy rounds
     // only (temperature 0, no penalties, no grammar mask); verification licenses every token.
     std::uint32_t ngram_draft_tokens = 0;

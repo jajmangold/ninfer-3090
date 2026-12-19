@@ -83,7 +83,7 @@ Program::Program(Forward& forward, DeviceContext& device, ProgramOptions options
     for (std::uint32_t i = 0; i < n_lanes; ++i) { lanes_[i].slot = i; }
     cur_ = &lanes_.front();
     host_logits_.resize(options_.token_domain);
-    mask_words_.resize((options_.token_domain + 31U) / 32U);
+    mask_words_.resize(((options_.grammar_vocab != 0 ? options_.grammar_vocab : options_.token_domain) + 31U) / 32U);
 }
 
 Program::~Program() noexcept {
