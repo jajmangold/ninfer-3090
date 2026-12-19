@@ -94,7 +94,12 @@ bool ggml_iq4_hmma_gx_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv
 
 bool ggml_iq4_hmma_covers(std::int32_t n, std::int32_t k, std::int32_t t) {
 #if defined(NINFER_SM70)
-    return iq4_hmma_enabled() && k == 3072 && n % ggml::kQ8HmmaTileRows == 0 && t >= kGgmlIq4HmmaMinTokens &&
+    // NINFER_GGML_IQ4_HMMA_MIN_T lowers the minimum width (experiment: columns beyond t are padding in the TP = 8 tile).
+    static const std::int32_t min_t = [] {
+        const char* v = std::getenv("NINFER_GGML_IQ4_HMMA_MIN_T");
+        return v != nullptr ? std::max<std::int32_t>(1, std::atoi(v)) : kGgmlIq4HmmaMinTokens;
+    }();
+    return iq4_hmma_enabled() && k == 3072 && n % ggml::kQ8HmmaTileRows == 0 && t >= min_t &&
            t <= kGgmlIq4HmmaMaxTokens;
 #else
     (void)n, (void)k, (void)t;
