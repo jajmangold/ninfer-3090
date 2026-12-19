@@ -667,6 +667,10 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
                                           : start + T)};
     const ops::AttentionHeadGeometry geometry{head_dim, heads, kv_heads};
 
+    // The staging buffers below are overwritten by blocking host copies that are not stream-ordered
+    // (DeviceBuffer::copy_from_host): wait for the previous call's kernels, which may still be reading
+    // them (back-to-back prefill chunks, observed once attention got faster).
+    CUDA_CHECK(cudaStreamSynchronize(impl.stream));
     std::vector<std::int32_t> positions(T);
     for (std::int32_t i = 0; i < T; ++i) { positions[i] = start + i; }
     impl.positions_buffer.copy_from_host(positions.data(), static_cast<std::size_t>(T) * sizeof(std::int32_t));
@@ -1014,6 +1018,7 @@ const Tensor& Forward::run_batched(std::span<const BatchedRun> runs, bool all_lo
         }
         valid_host[run.slot] = run.start + Wi;
     }
+    CUDA_CHECK(cudaStreamSynchronize(impl.stream)); // see run_impl: the staging copies are not stream-ordered
     impl.ids_b.copy_from_host(ids_host.data(), ids_host.size() * 4);
     impl.positions_b.copy_from_host(positions_host.data(), positions_host.size() * 4);
     impl.valid_b.copy_from_host(valid_host.data(), valid_host.size() * 4);
