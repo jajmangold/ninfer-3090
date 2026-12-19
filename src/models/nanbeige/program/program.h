@@ -294,6 +294,8 @@ struct ProgramOptions {
     std::uint32_t ngram_min_match = 12;
     // Concurrent lanes sharing the forward's KV slots (NB-026), 1..kMaximumConcurrency.
     std::uint32_t max_concurrency = 1;
+    // Tokens of the KV pool shared by the lanes (0: every lane owns max_context). A prompt that cannot fit it is rejected.
+    std::uint32_t shared_kv_tokens = 0;
 };
 
 class Program {

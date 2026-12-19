@@ -96,6 +96,9 @@ RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::Re
     auto data = qwen3_5::PreparedPromptAccess::take(std::move(prompt));
     if (data.token_ids.empty()) { throw std::invalid_argument("prompt must contain tokens"); }
     if (data.token_ids.size() > options_.max_context) { throw std::invalid_argument("prompt exceeds configured context capacity"); }
+    if (options_.shared_kv_tokens != 0 && data.token_ids.size() + 64U > options_.shared_kv_tokens) {
+        throw std::invalid_argument("prompt exceeds the shared KV pool (--kv-capacity)");
+    }
     if (data.has_media()) { throw std::invalid_argument("Nanbeige takes text only in this release"); }
     if (data.external_prefix_tokens != 0 || data.steering >= 0 || data.lora >= 0) {
         throw std::invalid_argument("Nanbeige has no prompt grafts, steering vectors or LoRA adapters");

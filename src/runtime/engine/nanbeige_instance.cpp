@@ -110,6 +110,7 @@ ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceConte
     program_options.max_context   = wanted.max_context;
     program_options.prefill_chunk = wanted.prefill_chunk;
     program_options.token_domain  = instance->model->config().vocab_size;
+    program_options.shared_kv_tokens = wanted.shared_kv_tokens;
     program_options.grammar_vocab = instance->model->resources().public_token_count;
     program_options.ngram_draft_tokens = wanted.ngram_draft_tokens;
     program_options.ngram_min_match    = wanted.ngram_min_match;
