@@ -267,8 +267,8 @@ int run_cached_case(KvCacheStorage storage = KvCacheStorage::BFloat16) {
 
 // --- append path ----------------------------------------------------------------------
 
-int run_append_case(KvCacheStorage storage = KvCacheStorage::BFloat16) {
-    const std::int32_t T    = 8;    // new (appended) tokens
+int run_append_case(KvCacheStorage storage = KvCacheStorage::BFloat16, std::int32_t T = 8) {
+    // T = new (appended) tokens; T > 256 takes the tiled attention path with the batch KV append.
     const std::int32_t base = 128;  // keys already in the cache
     const std::int32_t total = base + T;  // keys visible to the last query
     // The cache must hold the last appended key (position total-1, page (total-1)/page_size);
@@ -406,6 +406,8 @@ int main() {
     failures += run_append_case();
     failures += run_cached_case(KvCacheStorage::Int8Group64);
     failures += run_append_case(KvCacheStorage::Int8Group64);
+    failures += run_append_case(KvCacheStorage::BFloat16, 300);  // tiled path (width > 256)
+    failures += run_append_case(KvCacheStorage::Int8Group64, 300);
     if (failures == 0) {
         std::cout << "causal_gqa: all cases passed\n";
     } else {
