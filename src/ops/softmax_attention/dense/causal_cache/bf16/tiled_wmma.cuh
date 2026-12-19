@@ -173,47 +173,48 @@ __launch_bounds__(Schedule::kThreads, 1) __global__
                 *reinterpret_cast<uint4*>(&v_s[key_l * LD + d]) = vv;
             }
         } else {
-            constexpr int RowBytes = Quantized == 4 ? D / 2 : D;
-            constexpr int Group    = Quantized == 4 ? 32 : 64;
-            const std::int8_t* kblk = cache_k_i8 + paged_kv_element_offset<RowBytes, Geometry::KVHeads>(
+            constexpr int KB = kv_key_bits(Quantized), VB = kv_value_bits(Quantized);
+            constexpr int KRow = KB == 4 ? D / 2 : D, VRow = VB == 4 ? D / 2 : D;
+            constexpr int KGroup = KB == 4 ? 32 : 64, VGroup = VB == 4 ? 32 : 64;
+            const std::int8_t* kblk = cache_k_i8 + paged_kv_element_offset<KRow, Geometry::KVHeads>(
                                                        physical_page, kv_head, k0 & kPagedKVPageMask, 0);
-            const std::int8_t* vblk = cache_v_i8 + paged_kv_element_offset<RowBytes, Geometry::KVHeads>(
+            const std::int8_t* vblk = cache_v_i8 + paged_kv_element_offset<VRow, Geometry::KVHeads>(
                                                        physical_page, kv_head, k0 & kPagedKVPageMask, 0);
+            // 16 codes at dim d of one key row as 16 int8 codes (4 words, byte i = code i)
+            const auto fetch16 = []<int Bits>(const std::int8_t* row, int d, unsigned* w, std::integral_constant<int, Bits>) {
+                if constexpr (Bits == 4) {
+                    const uint2 p = *reinterpret_cast<const uint2*>(row + d / 2);
+                    const unsigned in[2] = {p.x, p.y};
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+                        for (int q = 0; q < 2; ++q) {
+                            unsigned r = 0;
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const unsigned nib = (in[h] >> (4 * (4 * q + j))) & 0xFu;
+                                r |= (static_cast<unsigned>(static_cast<int>(nib ^ 8u) - 8) & 0xFFu) << (8 * j);
+                            }
+                            w[2 * h + q] = r;
+                        }
+                    }
+                } else {
+                    const int4 p = *reinterpret_cast<const int4*>(row + d);
+                    w[0] = p.x; w[1] = p.y; w[2] = p.z; w[3] = p.w;
+                }
+            };
             constexpr int VecI8 = D / 16;
             for (int chunk = tid; chunk < Bc * VecI8; chunk += Threads) {
                 const int key_l = chunk / VecI8;
                 const int d     = (chunk % VecI8) * 16;
                 uint4 k0v = make_uint4(0, 0, 0, 0), k1v = k0v, v0v = k0v, v1v = k0v;
                 if (k0 + key_l <= max_query_abs) {
-                    const int slot  = (k0 + key_l) & kPagedKVPageMask;
-                    const auto sidx = paged_kv_element_offset<D / Group, Geometry::KVHeads>(physical_page, kv_head, slot, d / Group);
-                    const float ks  = __half2float(cache_k_scales[sidx]);
-                    const float vs  = __half2float(cache_v_scales[sidx]);
+                    const int slot = (k0 + key_l) & kPagedKVPageMask;
+                    const float ks = __half2float(cache_k_scales[paged_kv_element_offset<D / KGroup, Geometry::KVHeads>(physical_page, kv_head, slot, d / KGroup)]);
+                    const float vs = __half2float(cache_v_scales[paged_kv_element_offset<D / VGroup, Geometry::KVHeads>(physical_page, kv_head, slot, d / VGroup)]);
                     unsigned kw[4], vw[4];
-                    if constexpr (Quantized == 4) {
-                        const uint2 kp = *reinterpret_cast<const uint2*>(&kblk[key_l * RowBytes + d / 2]);
-                        const uint2 vp = *reinterpret_cast<const uint2*>(&vblk[key_l * RowBytes + d / 2]);
-                        // widen the 16 nibbles to 16 int8 codes (byte i = code i)
-                        const auto widen = [](unsigned w, unsigned* out) {
-#pragma unroll
-                            for (int q = 0; q < 2; ++q) {
-                                unsigned r = 0;
-#pragma unroll
-                                for (int j = 0; j < 4; ++j) {
-                                    const unsigned nib = (w >> (4 * (4 * q + j))) & 0xFu;
-                                    r |= (static_cast<unsigned>(static_cast<int>(nib ^ 8u) - 8) & 0xFFu) << (8 * j);
-                                }
-                                out[q] = r;
-                            }
-                        };
-                        widen(kp.x, kw); widen(kp.y, kw + 2);
-                        widen(vp.x, vw); widen(vp.y, vw + 2);
-                    } else {
-                        const int4 kp = *reinterpret_cast<const int4*>(&kblk[key_l * D + d]);
-                        const int4 vp = *reinterpret_cast<const int4*>(&vblk[key_l * D + d]);
-                        kw[0] = kp.x; kw[1] = kp.y; kw[2] = kp.z; kw[3] = kp.w;
-                        vw[0] = vp.x; vw[1] = vp.y; vw[2] = vp.z; vw[3] = vp.w;
-                    }
+                    fetch16(kblk + key_l * KRow, d, kw, std::integral_constant<int, KB>{});
+                    fetch16(vblk + key_l * VRow, d, vw, std::integral_constant<int, VB>{});
                     unsigned ko[8], vo[8];
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {

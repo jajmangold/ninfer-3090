@@ -139,6 +139,8 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) {
         return "int8-group64";
     case ninfer::KvCacheStorage::Int4Group32:
         return "int4-group32";
+    case ninfer::KvCacheStorage::Int8KeyInt4Value:
+        return "int8key-int4value";
     case ninfer::KvCacheStorage::Fp8E4M3Row256:
         return "fp8-e4m3-row256";
     case ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:

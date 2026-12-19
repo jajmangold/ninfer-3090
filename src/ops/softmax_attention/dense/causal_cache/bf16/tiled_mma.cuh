@@ -134,13 +134,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     int physical_page    = block_table[0];
 
 
-    const auto stage_i8_or_bf16 = [&]<typename Element>(Element* dst, const Element* bf16_src,
+    const auto stage_i8_or_bf16 = [&]<typename Element, int Bits>(Element* dst, const Element* bf16_src,
                                                         const std::int8_t* i8_src,
                                                         const __half* scales, int kv_head, int k0,
                                                         int max_query_abs, int physical_page,
-                                                        int tid) {
+                                                        int tid, std::integral_constant<int, Bits>) {
         if constexpr (Quantized) {
-            bf16_kv_stage_tile_i8<Geometry, Schedule, Quantized>(dst, i8_src, scales, kv_head, k0,
+            bf16_kv_stage_tile_i8<Geometry, Schedule, Bits>(dst, i8_src, scales, kv_head, k0,
                                                       max_query_abs, physical_page, tid);
         } else {
             bf16_kv_stage_tile<Geometry, Schedule>(dst, bf16_src, kv_head, k0, max_query_abs,
@@ -150,7 +150,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
 
     // Prologue: commit Q, then kick off K(0). The loop's wait<0> below drains both.
     ninfer::ops::cp_commit();
-    stage_i8_or_bf16(k_s, cache_k, cache_k_i8, cache_k_scales, kv_head, 0, max_query_abs, physical_page, tid);
+    stage_i8_or_bf16(k_s, cache_k, cache_k_i8, cache_k_scales, kv_head, 0, max_query_abs, physical_page, tid, std::integral_constant<int, kv_key_bits(Quantized)>{});
     ninfer::ops::cp_commit();
 
     const auto step = [&]<bool FullTile>(int kb) {
@@ -164,7 +164,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
 
         // Overlap V(kb) load against the QK MMA below. V is pure BF16 in the cache
         // (this fork's KV-plane typing), not the mixed-precision FP16 V upstream ships.
-        stage_i8_or_bf16(v_s, cache_v, cache_v_i8, cache_v_scales, kv_head, k0, max_query_abs, physical_page, tid);
+        stage_i8_or_bf16(v_s, cache_v, cache_v_i8, cache_v_scales, kv_head, k0, max_query_abs, physical_page, tid, std::integral_constant<int, kv_value_bits(Quantized)>{});
         ninfer::ops::cp_commit();
 
         // S = Q Kᵀ for this warp's 16 rows over all Bc keys, in registers.
@@ -219,7 +219,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
         // Prefetch K(kb+1) into the (now-free) K buffer, overlapping the PV MMA.
         if (kb + 1 < n_block_max) {
             physical_page = next_physical_page;
-            stage_i8_or_bf16(k_s, cache_k, cache_k_i8, cache_k_scales, kv_head, (kb + 1) * Bc, max_query_abs, physical_page, tid);
+            stage_i8_or_bf16(k_s, cache_k, cache_k_i8, cache_k_scales, kv_head, (kb + 1) * Bc, max_query_abs, physical_page, tid, std::integral_constant<int, kv_key_bits(Quantized)>{});
             ninfer::ops::cp_commit();
         }
 

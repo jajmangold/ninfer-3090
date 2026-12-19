@@ -92,6 +92,8 @@ std::string format_kv_cache(ninfer::KvCacheStorage storage) {
         return "rotated-lloyd4g64-v4g32";
     case ninfer::KvCacheStorage::Int4Group32:
         return "int4-group32";
+    case ninfer::KvCacheStorage::Int8KeyInt4Value:
+        return "int8key-int4value";
     case ninfer::KvCacheStorage::Nvfp4Group16:
         return "nvfp4";
     case ninfer::KvCacheStorage::Fp8KeyNvfp4Value:

@@ -95,7 +95,8 @@ inline void validate_nanbeige_options(const EngineOptions& options) {
          "the vision options");
     note(options.kv_cache != KvCacheStorage::BFloat16 &&
              options.kv_cache != KvCacheStorage::Int8Group64 &&
-             options.kv_cache != KvCacheStorage::Int4Group32,
+             options.kv_cache != KvCacheStorage::Int4Group32 &&
+             options.kv_cache != KvCacheStorage::Int8KeyInt4Value,
          "--kv-dtype");
     note(options.kv_capacity.mode == KvCapacityMode::Explicit && options.max_concurrency <= 1 &&
              options.kv_capacity.explicit_tokens != options.max_context,

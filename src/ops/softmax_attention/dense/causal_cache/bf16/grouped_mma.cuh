@@ -45,16 +45,17 @@ bf16_kv_load_grouped_tile(__nv_bfloat16* key_tile, __nv_bfloat16* value_tile,
 // Int8Group64 grouped-tile load: dequantize K and V tiles (see bf16_kv_stage_tile_i8). New keys
 // (key >= first_position) are never read here: the quantized route appends via the standalone
 // append kernel first and enters with a cached input, so every row comes from the cache planes.
-template <class G, class S, int Bits = 8>
+template <class G, class S, int KBits, int VBits>
 __device__ __forceinline__ void
 bf16_kv_load_grouped_tile_i8(__nv_bfloat16* key_tile, __nv_bfloat16* value_tile,
                              const std::int8_t* k_codes, const std::int8_t* v_codes,
                              const __half* k_scales, const __half* v_scales, int page, int head,
                              int begin, int end, int tid) {
     constexpr int D       = G::kHeadDim;
-    constexpr int RowBytes = Bits == 4 ? D / 2 : D;
-    constexpr int Group    = Bits == 4 ? 32 : 64;
-    const auto cache_base  = paged_kv_element_offset<RowBytes, G::KVHeads>(page, head, begin & kPagedKVPageMask, 0);
+    constexpr int KRow = KBits == 4 ? D / 2 : D, VRow = VBits == 4 ? D / 2 : D;
+    constexpr int KGroup = KBits == 4 ? 32 : 64, VGroup = VBits == 4 ? 32 : 64;
+    const auto k_base = paged_kv_element_offset<KRow, G::KVHeads>(page, head, begin & kPagedKVPageMask, 0);
+    const auto v_base = paged_kv_element_offset<VRow, G::KVHeads>(page, head, begin & kPagedKVPageMask, 0);
 #pragma unroll 1
     for (int i = tid; i < S::kKeyRows * (D / 16); i += S::kThreads) {
         const int row = i / (D / 16), d = i % (D / 16) * 16, key = begin + row;
@@ -69,17 +70,14 @@ bf16_kv_load_grouped_tile_i8(__nv_bfloat16* key_tile, __nv_bfloat16* value_tile,
             store_vec(reinterpret_cast<int4*>(vd2), make_int4(0, 0, 0, 0));
         } else {
             const int slot = (begin + row) & kPagedKVPageMask;
-            const float ks = __half2float(k_scales[paged_kv_element_offset<D / Group, G::KVHeads>(
-                page, head, slot, d / Group)]);
-            const float vs = __half2float(v_scales[paged_kv_element_offset<D / Group, G::KVHeads>(
-                page, head, slot, d / Group)]);
-            if constexpr (Bits == 4) {
-                i4_kv_dequant16(kd, kd2, k_codes + cache_base + row * RowBytes + d / 2, ks);
-                i4_kv_dequant16(vd, vd2, v_codes + cache_base + row * RowBytes + d / 2, vs);
-            } else {
-                i8_kv_dequant16(kd, kd2, k_codes + cache_base + row * D + d, ks);
-                i8_kv_dequant16(vd, vd2, v_codes + cache_base + row * D + d, vs);
-            }
+            const float ks = __half2float(k_scales[paged_kv_element_offset<D / KGroup, G::KVHeads>(
+                page, head, slot, d / KGroup)]);
+            const float vs = __half2float(v_scales[paged_kv_element_offset<D / VGroup, G::KVHeads>(
+                page, head, slot, d / VGroup)]);
+            if constexpr (KBits == 4) { i4_kv_dequant16(kd, kd2, k_codes + k_base + row * KRow + d / 2, ks); }
+            else { i8_kv_dequant16(kd, kd2, k_codes + k_base + row * D + d, ks); }
+            if constexpr (VBits == 4) { i4_kv_dequant16(vd, vd2, v_codes + v_base + row * VRow + d / 2, vs); }
+            else { i8_kv_dequant16(vd, vd2, v_codes + v_base + row * D + d, vs); }
         }
     }
 }
@@ -216,7 +214,7 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
             __syncthreads();
         }
         if constexpr (Quantized) {
-            bf16_kv_load_grouped_tile_i8<G, S, Quantized>(k_s, v_s, cache_k_i8, cache_v_i8, cache_k_scales,
+            bf16_kv_load_grouped_tile_i8<G, S, kv_key_bits(Quantized), kv_value_bits(Quantized)>(k_s, v_s, cache_k_i8, cache_v_i8, cache_k_scales,
                                                cache_v_scales,
                                                storage->pages[logical_page - page_window], head, k0,
                                                end, tid);

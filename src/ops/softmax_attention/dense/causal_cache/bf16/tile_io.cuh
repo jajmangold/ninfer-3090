@@ -78,6 +78,10 @@ __device__ __forceinline__ void i8_kv_dequant16(__nv_bfloat16* dst0, __nv_bfloat
     }
 }
 
+// Quantization code of a launch: 0 BF16, 8 int8 both planes, 4 int4 both planes, 84 int8 keys + int4 values.
+__host__ __device__ constexpr int kv_key_bits(int q) { return q == 84 ? 8 : q; }
+__host__ __device__ constexpr int kv_value_bits(int q) { return q == 84 ? 4 : q; }
+
 // Int4Group32: 16 codes are 8 bytes (two per byte, low nibble = even dim, signed symmetric) over one group-32 scale.
 __device__ __forceinline__ void i4_kv_dequant16(__nv_bfloat16* dst0, __nv_bfloat16* dst1, const std::int8_t* codes,
                                                 float scale) {

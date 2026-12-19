@@ -70,6 +70,11 @@ struct PagedKVStorageLayout {
         // gate for D128 profiles (e.g. Nanbeige); kernel support is tracked separately per model.
         if (head_dim % 64 == 0) { return symmetric({DType::I8, head_dim, DType::FP16, head_dim / 64}); }
         break;
+    case KvCacheStorage::Int8KeyInt4Value:
+        if (head_dim % 64 == 0) {
+            return {storage, head_dim, {DType::I8, head_dim, DType::FP16, head_dim / 64}, {DType::U8, head_dim / 2, DType::FP16, head_dim / 32}};
+        }
+        break;
     case KvCacheStorage::Int4Group32:
         if (head_dim % 32 == 0) { return symmetric({DType::U8, head_dim / 2, DType::FP16, head_dim / 32}); }
         break;
