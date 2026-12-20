@@ -75,6 +75,14 @@ ninfer_add_op_test(ninfer_cooperative_kernels_env_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cooperative_kernels_env.cpp"
   LIBRARIES ninfer_core)
 
+# FP8 blockwise (E4M3 + UE8M0, block 32) quantize/dequantize for the NemoChonk
+# BLOCK scheme: format goldens pinned on V100, kernel-vs-reference bit-exact
+# codes/scales, curated exact products, reserved-scale NaN, error bounds and
+# validation rejections.
+ninfer_add_op_test(ninfer_fp8_blockwise_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fp8_blockwise.cpp"
+  LIBRARIES ninfer_ops)
+
 # Host-only: the GatedDeltaNet head map in the FP64 oracle. The tiled map (value head h reads key
 # head h % Hqk, Qwen3.8-Flash-Next) on 16 q/k heads equals, bit for bit, the blocked map on q/k
 # tiled to one head per value head.
