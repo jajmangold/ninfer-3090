@@ -28,14 +28,13 @@ struct Bf16KvWmmaLayout {
     static constexpr int kK    = Bc * LD * 2;
     static constexpr int kS    = W * 16 * SLD * 4;
     static constexpr int kP    = W * 16 * PLD * 2;
-    static constexpr int kAl   = W * 16 * 4;
-    static constexpr int kBytes = kQ + 2 * kK + kS + kP + kAl;
+    static constexpr int kBytes = kQ + 2 * kK + kS + kP; // the per-row rescale factor lives in S column Bc (SLD padding)
 };
 
 // True when the WMMA kernel handles this geometry/schedule (8 warps x 16 rows is the limit of the 96 KB budget).
 template <class Geometry, class Schedule>
 inline constexpr bool bf16_kv_wmma_supported =
-    Geometry::kHeadDim == 128 && Schedule::kQueryRows == 64 && Schedule::kKeyRows == 64 &&
+    Geometry::kHeadDim == 128 && Schedule::kQueryRows == 64 && (Schedule::kKeyRows == 64 || Schedule::kKeyRows == 32) &&
     Bf16KvWmmaLayout<Geometry, Schedule>::kBytes <= kMaxDynamicSharedBytes;
 
 __device__ __forceinline__ uint4 bf16x8_to_half8_clamped(uint4 v) {
@@ -54,7 +53,7 @@ __device__ __forceinline__ uint4 bf16x8_to_half8_clamped(uint4 v) {
 }
 
 template <typename Geometry, class Schedule, int Quantized, typename Metadata>
-__launch_bounds__(Schedule::kThreads, 1) __global__
+__launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     void bf16_kv_tiled_wmma_kernel(const __nv_bfloat16* __restrict__ q,
                                    const __nv_bfloat16* __restrict__ cache_k,
                                    const __nv_bfloat16* __restrict__ cache_v,
@@ -83,7 +82,6 @@ __launch_bounds__(Schedule::kThreads, 1) __global__
     __half* v_s  = k_s + Bc * LD;
     float* s_all = reinterpret_cast<float*>(v_s + Bc * LD);
     __half* p_all = reinterpret_cast<__half*>(s_all + Schedule::kWarps * 16 * SLD);
-    float* al_all = reinterpret_cast<float*>(p_all + Schedule::kWarps * 16 * PLD);
 
     const int q_block = static_cast<int>(blockIdx.x);
     const int q_head  = static_cast<int>(blockIdx.y);
@@ -104,7 +102,6 @@ __launch_bounds__(Schedule::kThreads, 1) __global__
 
     float* s_w  = s_all + warp * 16 * SLD;
     __half* p_w = p_all + warp * 16 * PLD;
-    float* al_w = al_all + warp * 16;
 
     // Q tile -> FP16 (rows past the valid tokens are zero).
     {
@@ -280,13 +277,13 @@ __launch_bounds__(Schedule::kThreads, 1) __global__
             p_w[srow * PLD + col] = __float2half_rn(p);
         }
         state.accumulate(alpha, ls);
-        if (shalf == 0) { al_w[srow] = alpha; }
+        if (shalf == 0) { s_w[srow * SLD + Bc] = alpha; }
         __syncwarp();
 
         // O = O * alpha + P V.
         float a_e[8];
 #pragma unroll
-        for (int e = 0; e < 8; ++e) { a_e[e] = al_w[row_of[e]]; }
+        for (int e = 0; e < 8; ++e) { a_e[e] = s_w[row_of[e] * SLD + Bc]; }
 #pragma unroll
         for (int dt = 0; dt < D / 16; ++dt) {
 #pragma unroll

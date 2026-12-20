@@ -135,13 +135,23 @@ void launch_bf16_kv_tiled_mma(const CausalAttentionOperands& p, Bf16KvReadView c
     const auto launch = [&]<class Metadata>(Metadata metadata) {
         if constexpr (bf16_kv_wmma_supported<Geometry, Schedule>) {
             if (bf16_kv_wmma_enabled()) {
-                constexpr auto wkernel = bf16_kv_tiled_wmma_kernel<Geometry, Schedule, Quantized, Metadata>;
-                const int wbytes = bf16_kv_dynamic_shared<Bf16KvWmmaLayout<Geometry, Schedule>::kBytes, wkernel>();
-                const dim3 wgrid(div_up(p.width, Schedule::kQueryRows), Geometry::QHeads);
-                wkernel<<<wgrid, Schedule::kThreads, wbytes, stream>>>(
-                    p.q, cache.keys, cache.values, cache.k_codes, cache.v_codes, cache.k_scales, cache.v_scales,
-                    metadata, p.positions, p.scale, p.out, p.width);
-                CUDA_CHECK(cudaGetLastError());
+                // 32-key tiles with two CTAs per SM (48 KB each) by default; NINFER_ATTN_WMMA_KT=64 keeps the
+                // single-CTA 64-key schedule (for A/B runs).
+                static const bool kt64 = [] {
+                    const char* v = std::getenv("NINFER_ATTN_WMMA_KT");
+                    return v != nullptr && std::strcmp(v, "64") == 0;
+                }();
+                const auto run = [&]<class WS>() {
+                    constexpr auto wkernel = bf16_kv_tiled_wmma_kernel<Geometry, WS, Quantized, Metadata>;
+                    const int wbytes = bf16_kv_dynamic_shared<Bf16KvWmmaLayout<Geometry, WS>::kBytes, wkernel>();
+                    const dim3 wgrid(div_up(p.width, WS::kQueryRows), Geometry::QHeads);
+                    wkernel<<<wgrid, WS::kThreads, wbytes, stream>>>(
+                        p.q, cache.keys, cache.values, cache.k_codes, cache.v_codes, cache.k_scales, cache.v_scales,
+                        metadata, p.positions, p.scale, p.out, p.width);
+                    CUDA_CHECK(cudaGetLastError());
+                };
+                if (kt64) run.template operator()<Schedule>();
+                else run.template operator()<Bf16KvTiledMmaSchedule<Schedule::kQueryRows, 32, 2>>();
                 return;
             }
         }
