@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -36,9 +38,13 @@ def _tensor_bytes(tensor: torch.Tensor) -> bytes:
     return flat.numpy().tobytes()
 
 
+def _f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
 def _source_name(parameter) -> str:
     # tensor_source labels are "{store.path}:{name}[{begin}:{end})".
-    return parameter.source.label.rsplit(":", 1)[-1].split("[")[0]
+    return re.search(r":(.+)\[\d+:\d+\]$", parameter.source.label).group(1)
 
 
 def _convert(source: SafetensorsSource, out: Path, dropped: list[str] | None = None):
@@ -70,7 +76,7 @@ def test_emitted_config_matches_the_contract(tmp_path):
         "model_type": "nemochonk_text",
         "hidden_size": fixture.HIDDEN,
         "vocab_size": fixture.VOCAB,
-        "rms_norm_eps": fixture.EPS,
+        "rms_norm_eps": _f32(fixture.EPS),
         "streams": 3,
         "gdp_heads": fixture.GDP_HEADS,
         "gdp_dk": fixture.GDP_DK,
@@ -88,7 +94,7 @@ def test_emitted_config_matches_the_contract(tmp_path):
         "moe_latent": fixture.LATENT,
         "ffn_hidden": fixture.FFN_HIDDEN,
         "dense_hidden": fixture.DENSE_HIDDEN,
-        "routed_scale": fixture.ROUTED_SCALE,
+        "routed_scale": _f32(fixture.ROUTED_SCALE),
         "hybrid_layer_pattern": fixture.PATTERN,
     }
     params = model.parameters

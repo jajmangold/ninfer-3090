@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .dsv4_model import dsv4_gguf
 from .inkling2_model import inkling2_gguf
+from .nemochonk import nemochonk_direct
 from .methods import cast_direct, fp8_row_maxabs, grouped_absmax, import_encoded
 from .qwen4_exp import (
     bound_volume_id,
@@ -358,4 +359,5 @@ RECIPES = {
     "qwen4_exp_gguf": qwen4_exp_gguf,
     "dsv4_gguf": dsv4_gguf,
     "inkling2_gguf": inkling2_gguf,
+    "nemochonk_direct": nemochonk_direct,
 }
