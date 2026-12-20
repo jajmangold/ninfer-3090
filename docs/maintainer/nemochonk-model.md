@@ -1,7 +1,11 @@
 # NemoChonk (`nemochonk`) model
 
 Status: **config/pattern binding, text converter, real-subset structural
-census, and parameter binding landed (S1–S7a)**. This page is the
+census, parameter binding, and Engine dispatch recognition landed
+(S1–S7b)**. S7b: `is_nemochonk(Reader)` + registry pair
+(`Architecture::NemoChonk`) route a NemoChonk artifact to an explicit
+refusal — no Engine materialization/forward yet (S8 gated on residency
+decision, #77 merge, and #68). This page is the
 mathematical authority for the `src/models/nemochonk` binding and
 `tools/convert/nemochonk.py` converter, following the structure of
 `inkling2-model.md`. Tracking: `agents/nemocronk` #79 (P1.1); companion
