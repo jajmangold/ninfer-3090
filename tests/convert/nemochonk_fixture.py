@@ -89,6 +89,53 @@ def source_config() -> dict:
     }
 
 
+def nested_source_config() -> dict:
+    """The fixture's checkpoint-side config in the real nested params.json schema (#79 S6).
+
+    Same toy dimensions as ``source_config()`` so the nested path must emit exactly the
+    flat path's contract. Traps planted deliberately: ``dim != hidden_dim`` (trap B —
+    ``hidden_size`` reads ``dim``, ``dense_hidden`` reads ``hidden_dim``);
+    ``dsa.norm_eps = 1e-6`` differs from top-level ``norm_eps`` (the alias must read the
+    top-level leaf only); an ``mtp.dsa`` stub with different values (wrong-block pin);
+    inert ``vision_encoder``/``mtp``/``quantization`` leaves prove unknowns are ignored.
+    """
+    return {
+        "dim": HIDDEN,
+        "hidden_dim": DENSE_HIDDEN,
+        "vocab_size": VOCAB,
+        "norm_eps": EPS,
+        "hybrid_layer_pattern": PATTERN,
+        "n_heads": MQA_Q,
+        "n_kv_heads": MQA_KV,
+        "head_dim": MQA_DIM,
+        "gdp": {
+            "n_qk_heads": GDP_HEADS,
+            "n_v_heads": GDP_HEADS,
+            "qk_head_dim": GDP_DK,
+            "v_head_dim": GDP_DV,
+            "conv_kernel_size": GDP_CONV,
+            "num_householder": GDP_HOUSE,
+        },
+        "dsa": {
+            "n_heads": IDX_HEADS,
+            "head_dim": IDX_DIM,
+            "topk": IDX_TOPK,
+            "norm_eps": 1e-6,
+        },
+        "moe": {
+            "num_experts": EXPERTS,
+            "num_experts_per_tok": TOP_K,
+            "expert_latent_dim": LATENT,
+            "expert_hidden_dim": FFN_HIDDEN,
+            "routed_scale": ROUTED_SCALE,
+        },
+        "residual": {"wide_residual": {"num_residuals": STREAMS}},
+        "mtp": {"dsa": {"n_heads": 99, "head_dim": 99, "topk": 99, "norm_eps": 9e-9}},
+        "vision_encoder": {"depth": 2},
+        "quantization": {"bits": 4},
+    }
+
+
 def _value(name: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
     gen = torch.Generator().manual_seed(zlib.crc32(name.encode()))
     if dtype is torch.uint8:
@@ -225,13 +272,14 @@ def write(
     path: Path,
     *,
     config: dict | None = None,
+    config_name: str = "config.json",
     include_experts: bool = True,
     drop: tuple[str, ...] = (),
     replace: dict[str, torch.Tensor] | None = None,
     extra: dict[str, torch.Tensor] | None = None,
 ) -> Path:
     path.mkdir(parents=True, exist_ok=True)
-    (path / "config.json").write_text(json.dumps(config or source_config()))
+    (path / config_name).write_text(json.dumps(config or source_config()))
     save_file(
         tensors(include_experts=include_experts, drop=drop, replace=replace, extra=extra),
         path / "model.safetensors",
