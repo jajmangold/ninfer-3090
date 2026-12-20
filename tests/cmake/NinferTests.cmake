@@ -24,6 +24,7 @@ function(ninfer_add_test name)
     # the calls that configure them afterwards (and $<TARGET_FILE:...> in other tests) keep
     # working, but the target is never built and the test is labelled gpu (TestGpuClasses.cmake).
     add_executable(${name} EXCLUDE_FROM_ALL ${arg_SOURCES})
+    ninfer_test_includes(${name})
     target_link_libraries(${name} PRIVATE ${arg_LIBRARIES})
     add_test(NAME ${name} COMMAND ${name} ${arg_TEST_ARGS})
     return()
