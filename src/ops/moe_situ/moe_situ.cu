@@ -676,6 +676,64 @@ __device__ void mx_row_dot(const std::uint8_t* const (&codes)[R], const std::uin
     }
 }
 
+// MXFP4 (SituExpertBank::mxfp4, format MXFP4): E2M1 codes, one UE8M0 byte per 32 values. The decode pair below is
+// ported from chonk's moe_relu2.cu (D-020: dequant4 verified exhaustively over all 65536 inputs against the prior
+// form; half_pow2 exact for every byte >= 2, subnormals for 0/1). Values decode in FP32 registers: never through
+// FP16, whose exact window for folded UE8M0 scales is only bytes 104..140 (chonk D-017).
+__device__ __forceinline__ std::uint32_t mxfp4_dequant4(std::uint32_t h) {
+    const std::uint32_t idx = h & 0x7777U;
+    const std::uint32_t pos = __byte_perm(0x03020100U, 0x0C080604U, idx); // |v|*2: 0,1,2,3,4,6,8,12
+    const std::uint32_t neg = __byte_perm(0xFDFEFF00U, 0xF4F8FAFCU, idx); // (256 - |v|*2) & 255
+    const std::uint32_t q   = h & 0x8888U;
+    std::uint32_t m; // byte i = 0xFF iff nibble i is negative (inline PTX: the CUDA intrinsic ignores the replicate bit)
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(m) : "r"(q), "r"(q << 4), "r"(0x9D8CU));
+    return (pos & ~m) | (neg & m);
+}
+
+// 2^(e-127) * 0.5 from the UE8M0 byte by exponent-field construction; the 0.5 folds dequant4's doubled values.
+__device__ __forceinline__ float mxfp4_half_pow2(std::uint32_t e) {
+    return __int_as_float(e >= 2 ? static_cast<int>((e - 1) << 23) : (e == 1 ? 0x00400000 : 0x00200000));
+}
+
+__device__ __forceinline__ float mxfp4_byte_f(std::uint32_t v, int i) { return static_cast<float>(static_cast<int>(static_cast<std::int8_t>(v >> (8 * i)))); }
+
+// 8 weights (one uint32 of nibbles, low nibble first) dotted with 8 floats from shared memory; weights are doubled.
+__device__ __forceinline__ float mxfp4_dot8(std::uint32_t w, const float* x) {
+    const std::uint32_t a = mxfp4_dequant4(w & 0xFFFFU), b = mxfp4_dequant4(w >> 16);
+    const float4 x0 = *reinterpret_cast<const float4*>(x);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + 4);
+    float acc = mxfp4_byte_f(a, 0) * x0.x;
+    acc = fmaf(mxfp4_byte_f(a, 1), x0.y, acc);
+    acc = fmaf(mxfp4_byte_f(a, 2), x0.z, acc);
+    acc = fmaf(mxfp4_byte_f(a, 3), x0.w, acc);
+    acc = fmaf(mxfp4_byte_f(b, 0), x1.x, acc);
+    acc = fmaf(mxfp4_byte_f(b, 1), x1.y, acc);
+    acc = fmaf(mxfp4_byte_f(b, 2), x1.z, acc);
+    return fmaf(mxfp4_byte_f(b, 3), x1.w, acc);
+}
+
+// mx_row_dot over R MXFP4 rows (codes[r], n a multiple of 32; one UE8M0 scale per 32 values at scales[r]): each
+// lane takes 8-value chunks (one uint32 of codes, its scale byte loaded once per 4 uint32s), scales that chunk's
+// doubled-weight dot by half_pow2 in FP32, and the warp sums (warp_sum, so the total is route-independent).
+template <int R>
+__device__ void mxfp4_row_dot(const std::uint8_t* const (&codes)[R], const std::uint8_t* const (&scales)[R], int n, const float* x, float (&out)[R]) {
+    const int lane = threadIdx.x & 31;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) { acc[r] = 0.0F; }
+#pragma unroll 2
+    for (int c = lane; c < n / 8; c += 32) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const std::uint32_t wv = __ldg(reinterpret_cast<const std::uint32_t*>(codes[r]) + c);
+            const float sc         = mxfp4_half_pow2(__ldg(scales[r] + (c >> 2))); // c >> 2: the 32-value group of chunk c
+            acc[r]                 = fmaf(sc, mxfp4_dot8(wv, x + 8 * c), acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) { out[r] = warp_sum(acc[r]); }
+}
+
 struct BankArgs {
     bool nvfp4, tiled;
     const std::uint8_t* records;
@@ -689,6 +747,11 @@ struct BankArgs {
 // unchanged, so every other kernel's parameters, and its code, are what they were.
 struct MxBankArgs : BankArgs {
     const std::uint8_t *mx_gate_up, *mx_gate_up_scales, *mx_down, *mx_down_scales;
+};
+
+// BankArgs with an MXFP4 bank's planes (SituExpertBank::mxfp4), taken only by the MXFP4 kernels.
+struct Mxfp4BankArgs : BankArgs {
+    const std::uint8_t *mxfp4_w1, *mxfp4_w1_scales, *mxfp4_w2, *mxfp4_w2_scales;
 };
 
 __device__ __forceinline__ float situ(float g, float u, float gate_cap, float up_cap) {
@@ -821,6 +884,73 @@ down_mx_kernel(MxBankArgs b, const std::int32_t* __restrict__ ids, const float* 
     float v[1][1];
     mx_row_dot<1, 1>(dc, ds, b.inter, a, 0, v);
     if (lane == 0) { y[static_cast<std::int64_t>(entry) * b.hidden + h] = v[0][0]; }
+}
+
+// The MXFP4 kernels (SituExpertBank::mxfp4): gate_up_mx_kernel/down_mx_kernel minus the gate half and situ(),
+// one up projection with the relu2 clamp16-square at store. Rows per warp R = 4 (chonk's measured optimum, D-020):
+// each staged activation value is reused for 4 weight rows. Dynamic shared memory: the staged column (H or I
+// floats), plain staging. Rows past the end repeat the last row (unstored), so the loads never branch.
+constexpr int kMxfp4Rows = 4;
+
+__global__ void __launch_bounds__(kThreads)
+up_mxfp4_kernel(Mxfp4BankArgs b, const float* __restrict__ z, std::int64_t zs, const std::int32_t* __restrict__ ids, int top_k, float* __restrict__ act) {
+    extern __shared__ float2 shared[];
+    float* x = reinterpret_cast<float*>(shared);
+    const int entry = blockIdx.x, t = entry / top_k, e = ids[entry];
+    const float* col = z + t * zs;
+    for (int d = threadIdx.x; d < b.hidden; d += kThreads) { x[d] = col[d]; }
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.y * kWarps + warp) * kMxfp4Rows;
+    if (row0 >= b.inter) { return; }
+    const std::uint8_t* codes[kMxfp4Rows];
+    const std::uint8_t* scales[kMxfp4Rows];
+#pragma unroll
+    for (int q = 0; q < kMxfp4Rows; ++q) {
+        const int r = min(row0 + q, b.inter - 1);
+        codes[q]    = b.mxfp4_w1 + (static_cast<std::int64_t>(e) * b.inter + r) * (b.hidden / 2);
+        scales[q]   = b.mxfp4_w1_scales + (static_cast<std::int64_t>(e) * b.inter + r) * (b.hidden / 32);
+    }
+    float dots[kMxfp4Rows];
+    mxfp4_row_dot<kMxfp4Rows>(codes, scales, b.hidden, x, dots);
+    if (lane == 0) {
+#pragma unroll
+        for (int q = 0; q < kMxfp4Rows; ++q) {
+            if (row0 + q < b.inter) {
+                const float v = fmaxf(0.0F, fminf(dots[q], 16.0F));
+                act[static_cast<std::int64_t>(entry) * b.inter + row0 + q] = v * v;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kThreads)
+down_mxfp4_kernel(Mxfp4BankArgs b, const std::int32_t* __restrict__ ids, const float* __restrict__ act, float* __restrict__ y) {
+    extern __shared__ float2 shared[];
+    float* a = reinterpret_cast<float*>(shared);
+    const int entry = blockIdx.x, e = ids[entry];
+    const float* src = act + static_cast<std::int64_t>(entry) * b.inter;
+    for (int d = threadIdx.x; d < b.inter; d += kThreads) { a[d] = src[d]; }
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.y * kWarps + warp) * kMxfp4Rows;
+    if (row0 >= b.hidden) { return; }
+    const std::uint8_t* codes[kMxfp4Rows];
+    const std::uint8_t* scales[kMxfp4Rows];
+#pragma unroll
+    for (int q = 0; q < kMxfp4Rows; ++q) {
+        const int r = min(row0 + q, b.hidden - 1);
+        codes[q]    = b.mxfp4_w2 + (static_cast<std::int64_t>(e) * b.hidden + r) * (b.inter / 2);
+        scales[q]   = b.mxfp4_w2_scales + (static_cast<std::int64_t>(e) * b.hidden + r) * (b.inter / 32);
+    }
+    float dots[kMxfp4Rows];
+    mxfp4_row_dot<kMxfp4Rows>(codes, scales, b.inter, a, dots);
+    if (lane == 0) {
+#pragma unroll
+        for (int q = 0; q < kMxfp4Rows; ++q) {
+            if (row0 + q < b.hidden) { y[static_cast<std::int64_t>(entry) * b.hidden + row0 + q] = dots[q]; }
+        }
+    }
 }
 
 constexpr std::size_t kMaxShared = 96 * 1024; // the most dynamic shared memory a block may have on sm_70
@@ -1338,9 +1468,19 @@ BankArgs bank_args(const SituExpertBank& bank) {
         require(bank.hidden % 32 == 0 && bank.intermediate % 32 == 0, op, "MXFP8 banks need H and I multiples of 32");
         require(reinterpret_cast<std::uintptr_t>(bank.mx_gate_up) % 8 == 0 && reinterpret_cast<std::uintptr_t>(bank.mx_down) % 8 == 0, op,
                 "MXFP8 code arrays must be 8-byte aligned");
+    } else if (bank.format == QType::MXFP4) {
+        require(bank.mxfp4_w1 != nullptr && bank.mxfp4_w1_scales != nullptr && bank.mxfp4_w2 != nullptr && bank.mxfp4_w2_scales != nullptr, op,
+                "an MXFP4 plane is null");
+        require(bank.gate_up_scale == nullptr && bank.down_scale == nullptr, op, "MXFP4 banks carry no multipliers");
+        require(bank.hidden % 32 == 0 && bank.intermediate % 32 == 0, op, "MXFP4 banks need H and I multiples of 32");
+        // The kernels read codes as uint32s (rows are multiples of 32 values, so every row base keeps the base's
+        // alignment); 16-byte alignment matches the artifact's 256-byte plane alignment and chonk's contract.
+        require(reinterpret_cast<std::uintptr_t>(bank.mxfp4_w1) % 16 == 0 && reinterpret_cast<std::uintptr_t>(bank.mxfp4_w1_scales) % 16 == 0 &&
+                    reinterpret_cast<std::uintptr_t>(bank.mxfp4_w2) % 16 == 0 && reinterpret_cast<std::uintptr_t>(bank.mxfp4_w2_scales) % 16 == 0,
+                op, "MXFP4 planes must be 16-byte aligned");
     } else {
         require(bank.format == QType::BF16 && bank.gate_up != nullptr && bank.down != nullptr, op,
-                "the bank must be GGML_REC_NVFP4_NVFP4 records or two BF16 banks");
+                "the bank must be GGML_REC_NVFP4_NVFP4 records, two BF16 banks, or MXFP4 planes");
         require(bank.gate_up_scale == nullptr && bank.down_scale == nullptr, op, "BF16 banks carry no multipliers");
         require(bank.hidden % 8 == 0 && bank.intermediate % 8 == 0, op, "BF16 banks need H and I multiples of 8");
         require(reinterpret_cast<std::uintptr_t>(bank.gate_up) % 16 == 0 && reinterpret_cast<std::uintptr_t>(bank.down) % 16 == 0, op,
@@ -1349,6 +1489,17 @@ BankArgs bank_args(const SituExpertBank& bank) {
         b.down = static_cast<const __nv_bfloat16*>(bank.down);
     }
     return b;
+}
+
+// An MXFP4 bank's arguments (bank_args has checked it).
+Mxfp4BankArgs mxfp4_bank_args(const SituExpertBank& bank, const BankArgs& b) {
+    Mxfp4BankArgs m{};
+    static_cast<BankArgs&>(m) = b;
+    m.mxfp4_w1         = bank.mxfp4_w1;
+    m.mxfp4_w1_scales  = bank.mxfp4_w1_scales;
+    m.mxfp4_w2         = bank.mxfp4_w2;
+    m.mxfp4_w2_scales  = bank.mxfp4_w2_scales;
+    return m;
 }
 
 // An MXFP8 bank's arguments (bank_args has checked it).
@@ -1534,8 +1685,19 @@ void moe_situ_experts(const SituExpertBank& bank, const Tensor& z, const Tensor&
         list_bytes + (b.nvfp4 ? staged(bank.intermediate, columns) + planes : static_cast<std::size_t>(columns) * bank.intermediate * 4);
     const bool whole_planes =
         !b.nvfp4 || (bank.intermediate % (kNarrowPlanes * kGateRows) == 0 && bank.hidden % (kNarrowPlanes * kDownRows) == 0);
-    if (cols >= 2 && entries >= kNarrowMinEntries && bank.experts <= kMaxExperts && whole_planes &&
-        std::max(narrow_gate_shared, narrow_down_shared) <= kNarrowShared) {
+    // MXFP4 (relu2) banks run per-entry only in v1, before any narrow consideration: the expert-major route needs
+    // experts <= kMaxExperts (256) and its staging does not fit MXFP4 at wide geometry, and NemoChonk is E = 512.
+    // Two launches (up with relu2, down) plus the shared combine below; entries ride blockIdx.x, so E is uncapped.
+    if (bank.mxfp4()) {
+        const Mxfp4BankArgs mx4 = mxfp4_bank_args(bank, b);
+        const dim3 up_grid(entries, (bank.intermediate + kWarps * kMxfp4Rows - 1) / (kWarps * kMxfp4Rows));
+        const dim3 down_grid(entries, (bank.hidden + kWarps * kMxfp4Rows - 1) / (kWarps * kMxfp4Rows));
+        up_mxfp4_kernel<<<up_grid, kThreads, static_cast<std::size_t>(bank.hidden) * 4, stream>>>(mx4, zp, zs, id, top_k, act);
+        check_launch(op);
+        down_mxfp4_kernel<<<down_grid, kThreads, static_cast<std::size_t>(bank.intermediate) * 4, stream>>>(mx4, id, act, y);
+        check_launch(op);
+    } else if (cols >= 2 && entries >= kNarrowMinEntries && bank.experts <= kMaxExperts && whole_planes &&
+               std::max(narrow_gate_shared, narrow_down_shared) <= kNarrowShared) {
         const int slots = std::min(entries, bank.experts);
         const int gate_rows = b.nvfp4 ? kWarps * kNarrowPlanes * kGateRows : kWarps * kBf16Rows;
         const int down_rows = b.nvfp4 ? kWarps * kNarrowPlanes * kDownRows : 2 * kWarps * kBf16Rows;
