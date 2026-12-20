@@ -110,6 +110,17 @@ ninfer_add_test(ninfer_nemochonk_load_test
           "${PROJECT_SOURCE_DIR}/src/models/nemochonk/load.cpp"
   LIBRARIES ninfer_artifact)
 
+# NemoChonk Engine dispatch recognition (slice S7b, #79): is_nemochonk(Reader)
+# + registry pair resolution over a fake artifact; host only. STANDALONE.
+ninfer_add_test(ninfer_nemochonk_dispatch_test
+  STANDALONE
+  NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_nemochonk_dispatch.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/nemochonk/config.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/nemochonk/load.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/registry.cpp"
+  LIBRARIES ninfer_artifact)
+
 # Inkling-2's constraint frame (models/inkling2/frontend/constraint.cpp) over the shared grammar; host only.
 # STANDALONE: it compiles constraint.cpp itself, which the bundled ninfer_tests also links via the model runtime.
 ninfer_add_test(ninfer_inkling2_constraint_test

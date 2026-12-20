@@ -39,6 +39,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_nemochonk_config_test
   ninfer_nemochonk_config_roundtrip_test
   ninfer_nemochonk_load_test
+  ninfer_nemochonk_dispatch_test
   ninfer_dsv4_frontend_real_test
   ninfer_dsv4_perf_model_test
   ninfer_qwen3_5_dsv4_tokenizer_test
