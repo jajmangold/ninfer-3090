@@ -21,10 +21,11 @@ struct Bf16KvWmmaLayout {
     static constexpr int Br    = Schedule::kQueryRows;
     static constexpr int Bc    = Schedule::kKeyRows;
     static constexpr int W     = Schedule::kWarps;
+    static constexpr int H     = Schedule::kHeads;
     static constexpr int LD    = D + 8;  // halves; 16-byte multiple, bank-skewed
     static constexpr int SLD   = Bc + 4; // floats
     static constexpr int PLD   = Bc + 8; // halves
-    static constexpr int kQ    = Br * LD * 2;
+    static constexpr int kQ    = H * Br * LD * 2;
     static constexpr int kK    = Bc * LD * 2;
     static constexpr int kS    = W * 16 * SLD * 4;
     static constexpr int kP    = W * 16 * PLD * 2;
@@ -52,6 +53,37 @@ __device__ __forceinline__ uint4 bf16x8_to_half8_clamped(uint4 v) {
     return make_uint4(o[0], o[1], o[2], o[3]);
 }
 
+// 16 consecutive codes of one key row (int8, or packed signed int4 with the even element in the low nibble) times
+// their group scale, as 8 half2. The codes become halves by the 1024-bias trick (0x6400 | code is 1024 + code), so
+// the conversion is a PRMT/LOP3 and one exact HSUB2 instead of I2F/FMUL/F2F per element (those go through the MIO
+// queue); the single HMUL2 rounds the product the same as the float multiply did.
+template <int Bits>
+__device__ __forceinline__ void dequant16_half2(const std::int8_t* row, int d, __half2 scale, unsigned (&o)[8]) {
+    const auto as_h2 = [](unsigned v) { return *reinterpret_cast<__half2*>(&v); };
+    const auto as_u  = [](__half2 v) { return *reinterpret_cast<unsigned*>(&v); };
+    if constexpr (Bits == 4) {
+        const __half2 bias = as_h2(0x64086408u); // 1024 + 8
+        const uint2 p      = *reinterpret_cast<const uint2*>(row + d / 2);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned t = ((j < 4 ? p.x : p.y) >> (8 * (j & 3))) & 0xFFu;
+            const unsigned u = ((t & 0x0Fu) | ((t & 0xF0u) << 12)) ^ 0x00080008u | 0x64006400u;
+            o[j]             = as_u(__hmul2(__hsub2(as_h2(u), bias), scale));
+        }
+    } else {
+        const __half2 bias = as_h2(0x64806480u); // 1024 + 128
+        const int4 p       = *reinterpret_cast<const int4*>(row + d);
+        const unsigned w[4] = {static_cast<unsigned>(p.x), static_cast<unsigned>(p.y), static_cast<unsigned>(p.z),
+                               static_cast<unsigned>(p.w)};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned x = w[i] ^ 0x80808080u;
+            o[2 * i]         = as_u(__hmul2(__hsub2(as_h2(__byte_perm(x, 0x64646464u, 0x4140)), bias), scale));
+            o[2 * i + 1]     = as_u(__hmul2(__hsub2(as_h2(__byte_perm(x, 0x64646464u, 0x4342)), bias), scale));
+        }
+    }
+}
+
 template <typename Geometry, class Schedule, int Quantized, typename Metadata>
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     void bf16_kv_tiled_wmma_kernel(const __nv_bfloat16* __restrict__ q,
@@ -67,6 +99,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     using L = Bf16KvWmmaLayout<Geometry, Schedule>;
     constexpr int D       = L::D;
     constexpr int Br      = L::Br;
+    constexpr int H       = L::H;
     constexpr int Bc      = L::Bc;
     constexpr int LD      = L::LD;
     constexpr int SLD     = L::SLD;
@@ -74,27 +107,32 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     constexpr int Threads = Schedule::kThreads;
     constexpr int VecRow  = D / 8;
     constexpr unsigned FullMask = 0xffffffffu;
-    static_assert(Br == Schedule::kWarps * 16 && Bc % 16 == 0 && D % 16 == 0);
+    static_assert(H * Br == Schedule::kWarps * 16 && Bc % 16 == 0 && D % 16 == 0);
+    static_assert(Geometry::GroupSize % H == 0 && Geometry::QHeads % H == 0);
 
     extern __shared__ __align__(128) unsigned char wmma_smem[];
     __half* q_s  = reinterpret_cast<__half*>(wmma_smem);
-    __half* k_s  = q_s + Br * LD;
+    __half* k_s  = q_s + H * Br * LD;
     __half* v_s  = k_s + Bc * LD;
     float* s_all = reinterpret_cast<float*>(v_s + Bc * LD);
     __half* p_all = reinterpret_cast<__half*>(s_all + Schedule::kWarps * 16 * SLD);
 
     const int q_block = static_cast<int>(blockIdx.x);
-    const int q_head  = static_cast<int>(blockIdx.y);
+    const int head0   = static_cast<int>(blockIdx.y) * H; // first of this CTA's H query heads (all in one KV group)
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp    = tid >> 5;
     const int lane    = tid & 31;
+    const int hl      = warp / (Br / 16); // this warp's head within the CTA
+    const int wr      = warp % (Br / 16); // its 16-row slice of the query block
+    const int q_head  = head0 + hl;
     const int q0      = q_block * Br;
-    const int kv_head = q_head / Geometry::GroupSize;
+    const int kv_head = head0 / Geometry::GroupSize;
     const int tokens  = metadata.valid_tokens(width);
 
-    if (q_head >= Geometry::QHeads || q0 >= width) { return; }
+    if (head0 >= Geometry::QHeads || q0 >= width) { return; }
     if (q0 >= tokens) {
-        causal_zero_rows<Geometry>(out, q_head, q0, min(q0 + Br, width), tid, Threads);
+#pragma unroll
+        for (int h = 0; h < H; ++h) { causal_zero_rows<Geometry>(out, head0 + h, q0, min(q0 + Br, width), tid, Threads); }
         return;
     }
     const int base_pos              = positions[0];
@@ -103,18 +141,19 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     float* s_w  = s_all + warp * 16 * SLD;
     __half* p_w = p_all + warp * 16 * PLD;
 
-    // Q tile -> FP16 (rows past the valid tokens are zero).
+    // Q tiles of the CTA's heads -> FP16 (rows past the valid tokens are zero).
     {
-        constexpr int QRowStride     = D * Geometry::QHeads;
-        const __nv_bfloat16* q_block_ptr = q + causal_q_index<Geometry>(q_head, 0, q0);
-        for (int chunk = tid; chunk < Br * VecRow; chunk += Threads) {
-            const int row = chunk / VecRow;
+        constexpr int QRowStride = D * Geometry::QHeads;
+        for (int chunk = tid; chunk < H * Br * VecRow; chunk += Threads) {
+            const int h   = chunk / (Br * VecRow);
+            const int row = (chunk / VecRow) % Br;
             const int d   = (chunk % VecRow) * 8;
             uint4 v       = make_uint4(0, 0, 0, 0);
             if (q0 + row < tokens) {
-                v = bf16x8_to_half8_clamped(*reinterpret_cast<const uint4*>(&q_block_ptr[row * QRowStride + d]));
+                v = bf16x8_to_half8_clamped(*reinterpret_cast<const uint4*>(
+                    &q[causal_q_index<Geometry>(head0 + h, 0, q0) + row * QRowStride + d]));
             }
-            *reinterpret_cast<uint4*>(&q_s[row * LD + d]) = v;
+            *reinterpret_cast<uint4*>(&q_s[(h * Br + row) * LD + d]) = v;
         }
     }
 
@@ -138,7 +177,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     Bf16KvSoftmaxRow state; // one query row per lane pair; both lanes keep the same maximum
     const int srow  = lane >> 1;
     const int shalf = lane & 1;
-    const int qrow  = q0 + warp * 16 + srow;
+    const int qrow  = q0 + wr * 16 + srow;
     const bool qvalid = qrow < tokens;
     const int qabs    = base_pos + qrow;
 
@@ -177,29 +216,6 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
                                                        physical_page, kv_head, k0 & kPagedKVPageMask, 0);
             const std::int8_t* vblk = cache_v_i8 + paged_kv_element_offset<VRow, Geometry::KVHeads>(
                                                        physical_page, kv_head, k0 & kPagedKVPageMask, 0);
-            // 16 codes at dim d of one key row as 16 int8 codes (4 words, byte i = code i)
-            const auto fetch16 = []<int Bits>(const std::int8_t* row, int d, unsigned* w, std::integral_constant<int, Bits>) {
-                if constexpr (Bits == 4) {
-                    const uint2 p = *reinterpret_cast<const uint2*>(row + d / 2);
-                    const unsigned in[2] = {p.x, p.y};
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-#pragma unroll
-                        for (int q = 0; q < 2; ++q) {
-                            unsigned r = 0;
-#pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                const unsigned nib = (in[h] >> (4 * (4 * q + j))) & 0xFu;
-                                r |= (static_cast<unsigned>(static_cast<int>(nib ^ 8u) - 8) & 0xFFu) << (8 * j);
-                            }
-                            w[2 * h + q] = r;
-                        }
-                    }
-                } else {
-                    const int4 p = *reinterpret_cast<const int4*>(row + d);
-                    w[0] = p.x; w[1] = p.y; w[2] = p.z; w[3] = p.w;
-                }
-            };
             constexpr int VecI8 = D / 16;
             for (int chunk = tid; chunk < Bc * VecI8; chunk += Threads) {
                 const int key_l = chunk / VecI8;
@@ -207,24 +223,11 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
                 uint4 k0v = make_uint4(0, 0, 0, 0), k1v = k0v, v0v = k0v, v1v = k0v;
                 if (k0 + key_l <= max_query_abs) {
                     const int slot = (k0 + key_l) & kPagedKVPageMask;
-                    const float ks = __half2float(cache_k_scales[paged_kv_element_offset<D / KGroup, Geometry::KVHeads>(physical_page, kv_head, slot, d / KGroup)]);
-                    const float vs = __half2float(cache_v_scales[paged_kv_element_offset<D / VGroup, Geometry::KVHeads>(physical_page, kv_head, slot, d / VGroup)]);
-                    unsigned kw[4], vw[4];
-                    fetch16(kblk + key_l * KRow, d, kw, std::integral_constant<int, KB>{});
-                    fetch16(vblk + key_l * VRow, d, vw, std::integral_constant<int, VB>{});
+                    const __half ks = cache_k_scales[paged_kv_element_offset<D / KGroup, Geometry::KVHeads>(physical_page, kv_head, slot, d / KGroup)];
+                    const __half vs = cache_v_scales[paged_kv_element_offset<D / VGroup, Geometry::KVHeads>(physical_page, kv_head, slot, d / VGroup)];
                     unsigned ko[8], vo[8];
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const int i0 = 2 * j, i1 = 2 * j + 1;
-                        const auto kb0 = static_cast<std::int8_t>(kw[i0 >> 2] >> ((i0 & 3) * 8));
-                        const auto kb1 = static_cast<std::int8_t>(kw[i1 >> 2] >> ((i1 & 3) * 8));
-                        const auto vb0 = static_cast<std::int8_t>(vw[i0 >> 2] >> ((i0 & 3) * 8));
-                        const auto vb1 = static_cast<std::int8_t>(vw[i1 >> 2] >> ((i1 & 3) * 8));
-                        const __half2 kh = __floats2half2_rn(static_cast<float>(kb0) * ks, static_cast<float>(kb1) * ks);
-                        const __half2 vh = __floats2half2_rn(static_cast<float>(vb0) * vs, static_cast<float>(vb1) * vs);
-                        ko[j] = *reinterpret_cast<const unsigned*>(&kh);
-                        vo[j] = *reinterpret_cast<const unsigned*>(&vh);
-                    }
+                    dequant16_half2<KB>(kblk + key_l * KRow, d, __half2half2(ks), ko);
+                    dequant16_half2<VB>(vblk + key_l * VRow, d, __half2half2(vs), vo);
                     k0v = make_uint4(ko[0], ko[1], ko[2], ko[3]);
                     k1v = make_uint4(ko[4], ko[5], ko[6], ko[7]);
                     v0v = make_uint4(vo[0], vo[1], vo[2], vo[3]);
@@ -247,7 +250,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
             for (int kk = 0; kk < D / 16; ++kk) {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
-                wmma::load_matrix_sync(a, q_s + (warp * 16) * LD + kk * 16, LD);
+                wmma::load_matrix_sync(a, q_s + (hl * Br + wr * 16) * LD + kk * 16, LD);
                 wmma::load_matrix_sync(b, k_s + (nt * 16) * LD + kk * 16, LD);
                 wmma::mma_sync(sacc, a, b, sacc);
             }
@@ -317,7 +320,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
         }
         __syncwarp();
     }
-    causal_zero_rows<Geometry>(out, q_head, tokens, min(q0 + Br, width), tid, Threads);
+#pragma unroll
+    for (int h = 0; h < H; ++h) { causal_zero_rows<Geometry>(out, head0 + h, tokens, min(q0 + Br, width), tid, Threads); }
 }
 
 } // namespace ninfer::ops::detail

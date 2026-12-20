@@ -28,14 +28,15 @@ struct Bf16KvGroupedMmaSchedule {
 
 // Existing single-buffer Q/K/V pipeline. Page-local staging admits key tiles
 // dividing the 64-row physical page, not arbitrary multiples of the MMA shape.
-template <int QueryTile = 64, int KeyTile = 64, int MinBlocks = 1>
+template <int QueryTile = 64, int KeyTile = 64, int MinBlocks = 1, int Heads = 1>
 struct Bf16KvTiledMmaSchedule {
     static_assert(QueryTile == 16 || QueryTile == 32 || QueryTile == 64 || QueryTile == 128);
     static_assert(KeyTile == 16 || KeyTile == 32 || KeyTile == 64);
     static_assert(MinBlocks > 0);
     static constexpr int kQueryRows = QueryTile;
     static constexpr int kKeyRows   = KeyTile;
-    static constexpr int kWarps     = QueryTile / 16;
+    static constexpr int kHeads     = Heads; // query heads of one KV group a CTA runs against each staged K/V tile (WMMA kernel)
+    static constexpr int kWarps     = QueryTile / 16 * Heads;
     static constexpr int kThreads   = kWarps * 32;
     static constexpr int kMinBlocks = MinBlocks;
 };

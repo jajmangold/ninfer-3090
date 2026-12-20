@@ -144,14 +144,21 @@ void launch_bf16_kv_tiled_mma(const CausalAttentionOperands& p, Bf16KvReadView c
                 const auto run = [&]<class WS>() {
                     constexpr auto wkernel = bf16_kv_tiled_wmma_kernel<Geometry, WS, Quantized, Metadata>;
                     const int wbytes = bf16_kv_dynamic_shared<Bf16KvWmmaLayout<Geometry, WS>::kBytes, wkernel>();
-                    const dim3 wgrid(div_up(p.width, WS::kQueryRows), Geometry::QHeads);
+                    const dim3 wgrid(div_up(p.width, WS::kQueryRows), Geometry::QHeads / WS::kHeads);
                     wkernel<<<wgrid, WS::kThreads, wbytes, stream>>>(
                         p.q, cache.keys, cache.values, cache.k_codes, cache.v_codes, cache.k_scales, cache.v_scales,
                         metadata, p.positions, p.scale, p.out, p.width);
                     CUDA_CHECK(cudaGetLastError());
                 };
+                // NINFER_ATTN_WMMA_HEADS=2 runs two query heads of a KV group a CTA, sharing each staged K/V tile. Measured
+                // no faster than one head (one CTA a SM leaves its staging unoverlapped), so one head is the default.
+                static const bool one_head = [] {
+                    const char* v = std::getenv("NINFER_ATTN_WMMA_HEADS");
+                    return v == nullptr || std::strcmp(v, "2") != 0;
+                }();
                 if (kt64) run.template operator()<Schedule>();
-                else run.template operator()<Bf16KvTiledMmaSchedule<Schedule::kQueryRows, 32, 2>>();
+                else if (one_head || Geometry::GroupSize % 2 != 0) run.template operator()<Bf16KvTiledMmaSchedule<Schedule::kQueryRows, 32, 2>>();
+                else run.template operator()<Bf16KvTiledMmaSchedule<Schedule::kQueryRows, 32, 1, 2>>();
                 return;
             }
         }
