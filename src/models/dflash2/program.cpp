@@ -203,7 +203,8 @@ Program::Program(const Release& release, const Target& target, TargetHooks hooks
         const std::int32_t mask = i32(c.mask_token_id);
         cuda(cudaMemcpyAsync(tokens_.data, &mask, 4, cudaMemcpyHostToDevice, stream_), "mask id");
         Tensor first = masks_.slice(1, 1, 1);
-        workspace_.reset();
+        (void)cudaGetLastError(); // drop a stale, already-handled error (e.g. a failed probe allocation) that check_launch would blame on the next launch
+    workspace_.reset();
         hooks_.embed(tokens_.slice(0, 0, 1), first, workspace_, stream_);
         for (std::int32_t i = 2; i < b; ++i) {
             cuda(cudaMemcpyAsync(static_cast<float*>(masks_.data) + std::size_t(i) * h, first.data, std::size_t(h) * 4, cudaMemcpyDeviceToDevice,
@@ -236,6 +237,7 @@ void Program::extend(std::span<const Tensor> taps, std::int32_t n) {
     if (taps.size() != c.target_visits.size()) { throw std::invalid_argument("dflash2: one tap per target visit"); }
     if (n < 1 || n > max_chunk_) { throw std::invalid_argument("dflash2: bad extend size"); }
     const std::int32_t h = i32(c.hidden_size), kv = i32(std::size_t(c.kv_heads) * c.head_dim), nt = i32(taps.size());
+    (void)cudaGetLastError(); // drop a stale, already-handled error (e.g. a failed probe allocation) that check_launch would blame on the next launch
     workspace_.reset();
     // The taps side by side ([tap 0; tap 1; ...] per column), as fc reads them.
     Tensor joined = workspace_.alloc(DType::FP32, {nt * h, n});
@@ -349,6 +351,7 @@ void Program::submit_draft(std::int32_t n_drafts, const ops::DraftPick* pick, bo
     const Config& c = config_;
     const std::int32_t h = i32(c.hidden_size), kv = i32(std::size_t(c.kv_heads) * c.head_dim), q = i32(std::size_t(c.heads) * c.head_dim);
     const std::int32_t vocab = i32(target_.vocab_size), f = i32(c.intermediate_size), b = i32(c.block_size), groups = h / i32(c.conv_group);
+    (void)cudaGetLastError(); // drop a stale, already-handled error (e.g. a failed probe allocation) that check_launch would blame on the next launch
     workspace_.reset();
     // The block: the anchor's block embedding, then the masks.
     Tensor x = workspace_.alloc(DType::FP32, {h, b});
