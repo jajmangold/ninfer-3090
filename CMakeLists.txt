@@ -22,6 +22,26 @@ option(NINFER_HOST_ONLY "Configure without a CUDA compiler and build only the ho
 
 project(ninfer LANGUAGES C CXX)
 if(NOT NINFER_HOST_ONLY)
+  # nvcc (12.8) rejects GNU host compilers newer than 14, but with no
+  # CMAKE_CUDA_HOST_COMPILER it silently falls back to the system g++ and
+  # dies inside enable_language's compiler-id test with a cryptic #error
+  # (reproduced 2026-12-20). Default the CUDA host compiler to the CXX
+  # compiler — the documented gcc12 recipe then works with C/CXX pins
+  # alone — and fail loud, before enable_language, when that effective
+  # host compiler is GNU >= 15.
+  if(NOT CMAKE_CUDA_HOST_COMPILER)
+    set(CMAKE_CUDA_HOST_COMPILER ${CMAKE_CXX_COMPILER})
+  endif()
+  if(CMAKE_CUDA_HOST_COMPILER STREQUAL CMAKE_CXX_COMPILER
+     AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "15")
+    message(FATAL_ERROR
+      "CUDA host compiler defaults to CMAKE_CXX_COMPILER "
+      "(${CMAKE_CXX_COMPILER}, GNU ${CMAKE_CXX_COMPILER_VERSION}), which nvcc "
+      "rejects (GNU > 14 unsupported). Pin a supported host compiler with "
+      "-DCMAKE_CUDA_HOST_COMPILER=<gcc<=14 g++> (and matching "
+      "-DCMAKE_CXX_COMPILER), or pass -allow-unsupported-compiler via "
+      "CMAKE_CUDA_FLAGS at your own risk.")
+  endif()
   enable_language(CUDA)
 endif()
 
