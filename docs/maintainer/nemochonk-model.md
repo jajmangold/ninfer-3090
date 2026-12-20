@@ -183,12 +183,17 @@ numbers.
 Source-config census: no `config.json`/`params.json` sits beside the subset
 (only `manifest.json` + `subset.safetensors`); the real nested
 `mistralai/NemoChonk-Nano-95B-A7B-Preview` `params.json` (fetched
-2026-12-20) was translated in scratch to the converter's flat schema — 19
-mechanical leaf aliases, 0 guessed fields, converter code unchanged. Every
-translated value is confirmed or refused by the converter's eager
-shape/dtype validation over all 58,504 header entries. Ambiguity guards:
-`gdp.n_qk_heads == gdp.n_v_heads` (single `gdp_heads`), and top-level
-`hidden_dim` (12288) is the dense-FFN hidden width, not `dim` (3072).
+2026-12-20) was first translated in scratch to the converter's flat schema
+for S4 — 19 mechanical leaf aliases, 0 guessed fields. Since S6 the
+converter reads that nested schema natively (`_flatten_nested_params` in
+`tools/convert/nemochonk.py`, `params.json` discovery fallback in
+`SafetensorsSource`; `config.json` wins when both exist, both-schema dicts
+refuse). Every translated value is confirmed or refused by the converter's
+eager shape/dtype validation over all 58,504 header entries. Ambiguity
+guards: `gdp.n_qk_heads == gdp.n_v_heads` (single `gdp_heads`), and
+top-level `hidden_dim` (12288) is the dense-FFN hidden width, not `dim`
+(3072); top-level `norm_eps` feeds the `rms_norm_eps` alias — `dsa.norm_eps`
+is never read.
 
 | Family | Source | Emitted | Dropped | Refused |
 |---|---|---|---|---|
