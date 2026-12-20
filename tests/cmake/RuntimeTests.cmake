@@ -100,6 +100,16 @@ ninfer_add_test(ninfer_nemochonk_config_roundtrip_test
           "${PROJECT_SOURCE_DIR}/src/models/nemochonk/config.cpp"
   LIBRARIES ninfer_artifact)
 
+# NemoChonk MXFP4 expert-bank binding (slice S4, #77): one converter-fixture layer's
+# mxfp4_planes_v1 banks through Reader+Binder into moe_situ_experts vs the FP64 oracle fed
+# from artifact bytes. GPU (default label, so on neither the cpu nor host-only list);
+# takes the fixture .ninfer entry as argv[1] and skips (77) without it, like materialization.
+ninfer_add_test(ninfer_nemochonk_mxfp4_bind_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_nemochonk_mxfp4_bind.cpp"
+  LIBRARIES ninfer_model_loading)
+set_tests_properties(ninfer_nemochonk_mxfp4_bind_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # Inkling-2's constraint frame (models/inkling2/frontend/constraint.cpp) over the shared grammar; host only.
 # STANDALONE: it compiles constraint.cpp itself, which the bundled ninfer_tests also links via the model runtime.
 ninfer_add_test(ninfer_inkling2_constraint_test
