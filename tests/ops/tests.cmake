@@ -75,6 +75,13 @@ ninfer_add_op_test(ninfer_cooperative_kernels_env_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cooperative_kernels_env.cpp"
   LIBRARIES ninfer_core)
 
+# Top-K MoE router (NemoChonk scheme): bit-exact ids/order vs the
+# torch-cross-checked host reference, weights within expf tolerance,
+# padding rows, NaN/inf/tie adversarial inputs, validation rejections.
+ninfer_add_op_test(ninfer_moe_topk_route_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_topk_route.cpp"
+  LIBRARIES ninfer_ops)
+
 # Host-only: the GatedDeltaNet head map in the FP64 oracle. The tiled map (value head h reads key
 # head h % Hqk, Qwen3.8-Flash-Next) on 16 q/k heads equals, bit for bit, the blocked map on q/k
 # tiled to one head per value head.
