@@ -280,6 +280,10 @@ int run_validation_case() {
 } // namespace
 
 int main() {
+    if (ninfer::test::cuda_unavailable()) {
+        std::printf("SKIP: no CUDA device\n");
+        return 77;
+    }
     int failures = 0;
     // Slot topology keeps every cross-row dependency out: rows 0-1 update
     // in place on private slots, row 2 moves slot 2 -> slot 3 (slot 2 is never

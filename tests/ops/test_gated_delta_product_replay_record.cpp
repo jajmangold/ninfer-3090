@@ -326,6 +326,10 @@ int run_validation_case() {
 }
 
 int main() {
+    if (ninfer::test::cuda_unavailable()) {
+        std::printf("SKIP: no CUDA device\n");
+        return 77;
+    }
     int failures = 0;
     failures += run_case("gdp-record fp32 dense T=7", 7, false, DType::FP32);
     failures += run_case("gdp-record fp32 masked T=7", 7, true, DType::FP32);

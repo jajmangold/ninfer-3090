@@ -356,6 +356,10 @@ int run_validation_case() {
 } // namespace
 
 int main() {
+    if (ninfer::test::cuda_unavailable()) {
+        std::printf("SKIP: no CUDA device\n");
+        return 77;
+    }
     int failures = 0;
     failures += run_case("gdp-fold fp32", DType::FP32);
     failures += run_case("gdp-fold fp16", DType::FP16);
