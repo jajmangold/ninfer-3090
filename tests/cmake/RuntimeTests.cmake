@@ -107,6 +107,7 @@ ninfer_add_test(ninfer_nemochonk_load_test
   NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_nemochonk_load.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/nemochonk/config.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/nemochonk/load.cpp"
   LIBRARIES ninfer_artifact)
 
 # Inkling-2's constraint frame (models/inkling2/frontend/constraint.cpp) over the shared grammar; host only.

@@ -76,7 +76,7 @@ FakeObject fake_object(const std::string& name, Shape shape, bool bank) {
     if (bank) {
         o.format = "mxfp4";
         o.layout = "mxfp4_planes_v1";
-        const std::uint64_t n = shape.at(0), k = shape.at(1);
+        const std::uint64_t n = o.shape.at(0), k = o.shape.at(1);
         o.bytes = align256(n * k / 2) + n * k / 32;
     } else if (name.ends_with("/moe/router_biases")) {
         o.format = "fp32";
@@ -108,6 +108,7 @@ std::filesystem::path write_fake_artifact(const std::vector<FakeObject>& objects
     std::uint64_t offset = 0;
     for (std::size_t i = 0; i < objects.size(); ++i) {
         const auto& o = objects[i];
+        offset = align256(offset);
         const std::string id = "o" + std::to_string(i);
         Json shape = Json::array();
         for (const std::uint64_t d : o.shape) { shape.push_back(d); }

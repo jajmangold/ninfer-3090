@@ -1,0 +1,180 @@
+// Written for NInfer-3090. NemoChonk parameter census + binding (slice S7a,
+// #79). The census mirrors the converter's _expected allowlist
+// (tools/convert/nemochonk.py): direct tensors by logical name/shape, the two
+// stacked MXFP4 expert banks per MoE layer, qscale mates excluded (dropped
+// and counted by the converter). GDP key/value (and k/v conv, beta) carry
+// the householder multiple exactly as censused there; which axis the
+// multiple runs along is UNVERIFIED (converter note), recorded here as shape
+// census only.
+
+#include "models/nemochonk/model.h"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace ninfer::models::nemochonk {
+namespace {
+
+using artifact::Shape;
+
+std::string layer_prefix(std::uint32_t index) {
+    return "text/layers/" + std::to_string(index);
+}
+
+void connection_specs(std::vector<ParameterSpec>& specs, const std::string& prefix,
+                      std::uint64_t streams) {
+    specs.push_back({prefix + "/reader", {streams}, false, std::nullopt});
+    specs.push_back({prefix + "/writer", {streams}, false, std::nullopt});
+    specs.push_back({prefix + "/discount", {streams}, false, std::nullopt});
+}
+
+}  // namespace
+
+std::vector<ParameterSpec> expected_parameters(const Config& c) {
+    const std::uint64_t h = c.hidden_size;
+    std::vector<ParameterSpec> specs;
+    specs.push_back({"text/token_embedding", {c.vocab_size, h}, false, std::nullopt});
+    specs.push_back({"text/output_head", {c.vocab_size, h}, false, std::nullopt});
+    specs.push_back({"text/final_norm", {h}, false, std::nullopt});
+    specs.push_back({"text/readout_logit", {c.streams}, false, std::nullopt});
+
+    for (const LayerBinding& layer : c.layers) {
+        const std::string L = layer_prefix(layer.index);
+        if (layer.attention == AttentionKind::Gdp) {
+            const std::uint64_t q = std::uint64_t(c.gdp_heads) * c.gdp_dk;
+            const std::uint64_t v = std::uint64_t(c.gdp_heads) * c.gdp_dv;
+            const std::uint64_t house = c.gdp_householder;
+            const std::string g = L + "/gdp";
+            specs.push_back({g + "/query", {q, h}, false, std::nullopt});
+            specs.push_back({g + "/key", {q * house, h}, false, std::nullopt});
+            specs.push_back({g + "/value", {v * house, h}, false, std::nullopt});
+            specs.push_back({g + "/output_gate", {v, h}, false, std::nullopt});
+            specs.push_back({g + "/output", {h, v}, false, std::nullopt});
+            specs.push_back({g + "/q_conv", {q, c.gdp_conv_kernel}, false, std::nullopt});
+            specs.push_back({g + "/k_conv", {q * house, c.gdp_conv_kernel}, false, std::nullopt});
+            specs.push_back({g + "/v_conv", {v * house, c.gdp_conv_kernel}, false, std::nullopt});
+            specs.push_back({g + "/beta", {std::uint64_t(c.gdp_heads) * house, h}, false,
+                             std::nullopt});
+            specs.push_back({g + "/decay", {c.gdp_heads, h}, false, std::nullopt});
+            specs.push_back({g + "/decay_a_log", {c.gdp_heads}, false, std::nullopt});
+            specs.push_back({g + "/decay_dt_bias", {c.gdp_heads}, false, std::nullopt});
+            specs.push_back({g + "/output_norm", {v}, false, std::nullopt});
+        } else if (layer.attention == AttentionKind::Mqa) {
+            const std::uint64_t rows_q = std::uint64_t(c.mqa_q_heads) * c.mqa_head_dim;
+            const std::uint64_t rows_kv = std::uint64_t(c.mqa_kv_heads) * c.mqa_head_dim;
+            const std::uint64_t idx_q = std::uint64_t(c.indexer_heads) * c.indexer_dim;
+            const std::string a = L + "/attention";
+            specs.push_back({a + "/query", {rows_q, h}, false, std::nullopt});
+            specs.push_back({a + "/key", {rows_kv, h}, false, std::nullopt});
+            specs.push_back({a + "/value", {rows_kv, h}, false, std::nullopt});
+            specs.push_back({a + "/output", {h, rows_q}, false, std::nullopt});
+            specs.push_back({a + "/indexer/query", {idx_q, h}, false, std::nullopt});
+            specs.push_back({a + "/indexer/key", {c.indexer_dim, h}, false, std::nullopt});
+            specs.push_back({a + "/indexer/weights", {c.indexer_heads, h}, false, std::nullopt});
+            specs.push_back({a + "/indexer/k_norm", {c.indexer_dim}, false, std::nullopt});
+            specs.push_back({a + "/indexer/k_norm_bias", {c.indexer_dim}, false, std::nullopt});
+            specs.push_back({a + "/indexer/q_input_norm", {h}, false, std::nullopt});
+            specs.push_back({a + "/indexer/q_input_norm_bias", {h}, false, std::nullopt});
+        }
+        if (layer.attention) {
+            specs.push_back({L + "/attention_norm", {h}, false, std::nullopt});
+            connection_specs(specs, L + "/attention_connection", c.streams);
+        }
+        if (layer.ffn == FfnKind::Moe) {
+            const std::string m = L + "/moe";
+            specs.push_back({L + "/ffn_norm", {h}, false, std::nullopt});
+            connection_specs(specs, L + "/ffn_connection", c.streams);
+            specs.push_back({m + "/router", {c.experts, h}, false, std::nullopt});
+            specs.push_back({m + "/router_biases", {c.experts}, false, QType::FP32});
+            specs.push_back({m + "/down_projection", {c.moe_latent, h}, false, std::nullopt});
+            specs.push_back({m + "/up_projection", {h, c.moe_latent}, false, std::nullopt});
+            specs.push_back({m + "/expert_norm", {c.moe_latent}, false, std::nullopt});
+            specs.push_back({m + "/shared/w1", {c.ffn_hidden, h}, false, std::nullopt});
+            specs.push_back({m + "/shared/w2", {h, c.ffn_hidden}, false, std::nullopt});
+            specs.push_back({m + "/pre_norm", {h}, false, std::nullopt});
+            specs.push_back({m + "/shortcut_reader", {c.streams}, false, std::nullopt});
+            specs.push_back({m + "/experts/w1",
+                             {std::uint64_t(c.experts) * c.ffn_hidden, c.moe_latent}, true,
+                             QType::MXFP4});
+            specs.push_back({m + "/experts/w2",
+                             {std::uint64_t(c.experts) * c.moe_latent, c.ffn_hidden}, true,
+                             QType::MXFP4});
+        } else if (layer.ffn == FfnKind::Dense) {
+            specs.push_back({L + "/ffn_norm", {h}, false, std::nullopt});
+            connection_specs(specs, L + "/ffn_connection", c.streams);
+            specs.push_back({L + "/mlp/w1", {c.dense_hidden, h}, false, std::nullopt});
+            specs.push_back({L + "/mlp/w2", {h, c.dense_hidden}, false, std::nullopt});
+        }
+    }
+    return specs;
+}
+
+BoundParameters bind_parameters(artifact::Binder& binder, const Config& config) {
+    const std::vector<ParameterSpec> specs = expected_parameters(config);
+    BoundParameters bound;
+    bound.references.reserve(specs.size());
+    std::unordered_map<std::string, artifact::ParameterReference> by_name;
+    by_name.reserve(specs.size());
+    for (const ParameterSpec& spec : specs) {
+        artifact::ParameterReference ref = binder.parameter(
+            spec.name, spec.shape, artifact::Residency::Device, spec.exact_format);
+        by_name.emplace(spec.name, ref);
+        bound.references.push_back(std::move(ref));
+    }
+    const auto get = [&](const std::string& name) { return by_name.at(name); };
+    const auto connection = [&](const std::string& prefix) {
+        return ConnectionWeights{get(prefix + "/reader"), get(prefix + "/writer"),
+                                 get(prefix + "/discount")};
+    };
+    bound.token_embedding = get("text/token_embedding");
+    bound.output_head = get("text/output_head");
+    bound.final_norm = get("text/final_norm");
+    bound.readout_logit = get("text/readout_logit");
+    for (const LayerBinding& layer : config.layers) {
+        const std::string L = layer_prefix(layer.index);
+        LayerWeights w;
+        w.index = layer.index;
+        if (layer.attention == AttentionKind::Gdp) {
+            const std::string g = L + "/gdp";
+            w.gdp = GdpWeights{get(g + "/query"), get(g + "/key"), get(g + "/value"),
+                               get(g + "/output_gate"), get(g + "/output"), get(g + "/q_conv"),
+                               get(g + "/k_conv"), get(g + "/v_conv"), get(g + "/beta"),
+                               get(g + "/decay"), get(g + "/decay_a_log"),
+                               get(g + "/decay_dt_bias"), get(g + "/output_norm")};
+        } else if (layer.attention == AttentionKind::Mqa) {
+            const std::string a = L + "/attention";
+            w.mqa = MqaWeights{get(a + "/query"), get(a + "/key"), get(a + "/value"),
+                               get(a + "/output"), get(a + "/indexer/query"),
+                               get(a + "/indexer/key"), get(a + "/indexer/weights"),
+                               get(a + "/indexer/k_norm"), get(a + "/indexer/k_norm_bias"),
+                               get(a + "/indexer/q_input_norm"),
+                               get(a + "/indexer/q_input_norm_bias")};
+        }
+        if (layer.attention) {
+            w.attention_norm = get(L + "/attention_norm");
+            w.attention_connection = connection(L + "/attention_connection");
+        }
+        if (layer.ffn == FfnKind::Moe) {
+            const std::string m = L + "/moe";
+            w.ffn_norm = get(L + "/ffn_norm");
+            w.ffn_connection = connection(L + "/ffn_connection");
+            w.moe = MoeWeights{get(m + "/router"), get(m + "/router_biases"),
+                               get(m + "/down_projection"), get(m + "/up_projection"),
+                               get(m + "/expert_norm"), get(m + "/shared/w1"),
+                               get(m + "/shared/w2"), get(m + "/pre_norm"),
+                               get(m + "/shortcut_reader"), get(m + "/experts/w1"),
+                               get(m + "/experts/w2")};
+        } else if (layer.ffn == FfnKind::Dense) {
+            w.ffn_norm = get(L + "/ffn_norm");
+            w.ffn_connection = connection(L + "/ffn_connection");
+            w.dense = DenseWeights{get(L + "/mlp/w1"), get(L + "/mlp/w2")};
+        }
+        bound.layers.push_back(std::move(w));
+    }
+    return bound;
+}
+
+}  // namespace ninfer::models::nemochonk
