@@ -8,8 +8,9 @@ grouping of ``src/models/nemochonk/config.cpp`` (an ``M``/``*`` slot opens a lay
 ``E`` slot joins it as the MoE FFN, ``-`` is a standalone dense FFN). Toy pattern ``ME-M*E-``
 covers every combination: layer 0 GDP+MoE, layer 2 dense, layer 3 GDP only, layer 4 MQA+MoE,
 layer 6 dense. ``qscale_weight`` F32 tensors are present exactly as in the checkpoint (the
-converter drops and counts them); routed ``experts.*`` U8 tensors are included only on request
-(their bank emission is converter slice S3, out of scope here).
+converter drops and counts them); routed ``experts.*`` U8 tensors are hand-packed MXFP4
+(E2M1 codes low-nibble-first + UE8M0 scale bytes, slice S3) and included by default, so a
+conversion fixture is complete: an expert tensor missing from it is a refusal case (``drop``).
 """
 
 from __future__ import annotations
@@ -28,6 +29,35 @@ IDX_HEADS, IDX_DIM, IDX_TOPK = 2, 8, 16
 EXPERTS, TOP_K, LATENT, FFN_HIDDEN, DENSE_HIDDEN = 4, 2, 32, 64, 96
 ROUTED_SCALE = 3.16
 PATTERN = "ME-M*E-"
+
+# Hand-packed MXFP4 expert bytes (slice S3 bars): every scale byte below must
+# reach the artifact verbatim, and the code pattern plants both nibbles,
+# negative codes (indices 8..15, incl. -0.0 at 8 and -6 at 15), +6 (index 7),
+# and all-zero rows.
+MXFP4_SCALE_BYTES = (62, 90, 103, 104, 125, 127)
+_MXFP4_ROW0 = (0, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15, 8)
+
+
+def _expert_codes(expert: int, part: str, rows: int, k: int) -> torch.Tensor:
+    """Packed U8 E2M1 codes [rows, k//2], low nibble first, with planted specials."""
+    cols = torch.arange(k)
+    idx = (torch.arange(rows).unsqueeze(1) * 7 + cols.unsqueeze(0) * 3 + expert * 5) % 16
+    if rows > 2:
+        idx[0, : min(16, k)] = torch.tensor(_MXFP4_ROW0[: min(16, k)])
+    if expert == 1 and part == "w1" and rows > 2:
+        idx[1:3] = 0  # all-zero block (zero codes, nonzero scales still decode to 0)
+    if expert == 2 and part == "w2":
+        idx[0] = 0
+    lo, hi = idx[:, 0::2], idx[:, 1::2]
+    return (lo | (hi << 4)).to(torch.uint8)
+
+
+def _expert_scales(expert: int, part: str, rows: int, groups: int) -> torch.Tensor:
+    """UE8M0 scale bytes [rows, groups] cycling MXFP4_SCALE_BYTES (all six used)."""
+    flat = torch.arange(rows * groups)
+    offset = expert * 3 + (0 if part == "w1" else 1)
+    table = torch.tensor(MXFP4_SCALE_BYTES, dtype=torch.uint8)
+    return table[(flat + offset) % len(MXFP4_SCALE_BYTES)].reshape(rows, groups)
 
 
 def source_config() -> dict:
@@ -88,7 +118,7 @@ def _layers() -> list[tuple[int, str | None, str | None]]:
 
 def tensors(
     *,
-    include_experts: bool = False,
+    include_experts: bool = True,
     drop: tuple[str, ...] = (),
     replace: dict[str, torch.Tensor] | None = None,
     extra: dict[str, torch.Tensor] | None = None,
@@ -166,10 +196,17 @@ def tensors(
             add(p + "shortcut_moe_reader.read_logit", (STREAMS,))
             if include_experts:
                 for e in range(EXPERTS):
-                    add(p + f"experts.{e}.w1.weight", (FFN_HIDDEN, LATENT // 2), torch.uint8)
-                    add(p + f"experts.{e}.w1.weight_scale", (FFN_HIDDEN, LATENT // 32), torch.uint8)
-                    add(p + f"experts.{e}.w2.weight", (LATENT, FFN_HIDDEN // 2), torch.uint8)
-                    add(p + f"experts.{e}.w2.weight_scale", (LATENT, FFN_HIDDEN // 32), torch.uint8)
+                    # Census shapes: w1 U8 [I, latent//2] + scales [I, latent//32];
+                    # w2 U8 [latent, I//2] + scales [latent, I//32] (real: w1 [4096,384]
+                    # + [4096,24], w2 [768,2048] + [768,128]).
+                    out[p + f"experts.{e}.w1.weight"] = _expert_codes(e, "w1", FFN_HIDDEN, LATENT)
+                    out[p + f"experts.{e}.w1.weight_scale"] = _expert_scales(
+                        e, "w1", FFN_HIDDEN, LATENT // 32
+                    )
+                    out[p + f"experts.{e}.w2.weight"] = _expert_codes(e, "w2", LATENT, FFN_HIDDEN)
+                    out[p + f"experts.{e}.w2.weight_scale"] = _expert_scales(
+                        e, "w2", LATENT, FFN_HIDDEN // 32
+                    )
         elif ffn == "dense":
             add(p + "ffn_norm.weight", (h,))
             connection(p + "ffn_connection.")
@@ -188,7 +225,7 @@ def write(
     path: Path,
     *,
     config: dict | None = None,
-    include_experts: bool = False,
+    include_experts: bool = True,
     drop: tuple[str, ...] = (),
     replace: dict[str, torch.Tensor] | None = None,
     extra: dict[str, torch.Tensor] | None = None,
