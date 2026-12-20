@@ -177,4 +177,6 @@ BoundParameters bind_parameters(artifact::Binder& binder, const Config& config) 
     return bound;
 }
 
+bool is_nemochonk(const artifact::Reader& reader) { return is_nemochonk_config(reader.directory()); }
+
 }  // namespace ninfer::models::nemochonk

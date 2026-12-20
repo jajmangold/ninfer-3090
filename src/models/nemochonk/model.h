@@ -116,4 +116,9 @@ struct BoundParameters {
 // the parameter on a missing binding or a shape/format mismatch.
 [[nodiscard]] BoundParameters bind_parameters(artifact::Binder& binder, const Config& config);
 
+// True when the artifact's text component carries the NemoChonk config pair
+// (slice S7b, #79): Engine dispatch recognition only — no materialization or
+// forward path exists yet (#68 open).
+[[nodiscard]] bool is_nemochonk(const artifact::Reader& reader);
+
 }  // namespace ninfer::models::nemochonk

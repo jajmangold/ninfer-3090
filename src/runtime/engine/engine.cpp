@@ -14,6 +14,7 @@
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/validate_options.h"
 #include "runtime/engine/dsv4_instance.h"
+#include "runtime/engine/nemochonk_instance.h"
 #include "runtime/engine/qwen4_exp_instance.h"
 
 #include <algorithm>
@@ -366,6 +367,9 @@ public:
         if (runtime::artifact_is_dsv4(options.artifact_path)) {
             construct_dsv4();
             return;
+        }
+        if (runtime::artifact_is_nemochonk(options.artifact_path)) {
+            runtime::construct_nemochonk(options.artifact_path);
         }
         auto constructed    = runtime::construct_model(options, device);
         active              = std::move(constructed.instance);

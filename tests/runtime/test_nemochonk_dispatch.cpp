@@ -52,10 +52,17 @@ std::filesystem::path write_config_artifact(const Json& config) {
 
     Json root;
     root["components"] = {{"text", {{"config", config}, {"resources", Json::object()}}}};
-    root["objects"] = Json::array();
-    root["bindings"] = Json::object();
+    root["objects"] = Json::array(
+        {{{"id", "o0"},
+          {"kind", "tensor"},
+          {"shape", Json::array({1})},
+          {"format", "bf16"},
+          {"layout", "contiguous_le_v1"},
+          {"offset", 0},
+          {"bytes", 2}}});
+    root["bindings"] = Json::object({{"dispatch/fixture_dummy", {{"object", "o0"}}}});
     root["uses"] = Json::array();
-    root["files"] = Json::array({{{"path", nullptr}, {"payload_bytes", 0}}});
+    root["files"] = Json::array({{{"path", nullptr}, {"payload_bytes", 4096}}});
     root["metadata"] = {{"name", "nemochonk-dispatch-test"}};
 
     const std::string text = root.dump();
@@ -76,6 +83,7 @@ std::filesystem::path write_config_artifact(const Json& config) {
     const std::size_t aligned = (position + 4095) / 4096 * 4096;
     file.write(std::string(aligned - position, '\0').data(),
                static_cast<std::streamsize>(aligned - position));
+    file.write(std::string(4096, '\0').data(), 4096);
     return entry;
 }
 
