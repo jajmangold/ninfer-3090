@@ -18,3 +18,11 @@ ninfer_finalize_bundle(ninfer_tests)
 
 # After every test above exists: label each one cpu or gpu (see the file for what that means).
 include(cmake/TestGpuClasses.cmake)
+
+# Standalone CUDA perf harness (not a ctest: needs an idle GPU, pin by UUID). Mirrors
+# chonk's moe_relu2_perf_check.cu method for the fork's MXFP4 relu2 experts (#77 S4).
+if(NOT NINFER_HOST_ONLY)
+  add_executable(moe_situ_mxfp4_perf_check "${CMAKE_CURRENT_LIST_DIR}/moe_situ_mxfp4_perf_check.cu")
+  ninfer_test_includes(moe_situ_mxfp4_perf_check)
+  target_link_libraries(moe_situ_mxfp4_perf_check PRIVATE ninfer_ops)
+endif()
