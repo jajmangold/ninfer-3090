@@ -81,6 +81,27 @@ ninfer_add_op_test(ninfer_cooperative_kernels_env_test
 ninfer_add_op_test(ninfer_gated_delta_product_test NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_product.cpp")
 
+# GDP batch update (decode width) through the public op against per-row FP64
+# oracle references: mixed slot selectors, FP32/FP16 pooled states, normalized
+# and raw q/k, untouched-slot and guard checks, plus a validation rejection.
+ninfer_add_op_test(ninfer_gated_delta_product_batch_update_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_product_batch_update.cpp"
+  LIBRARIES ninfer_ops)
+
+# GDP record-vs-direct equivalence: bit-identical live outputs, untouched
+# pooled states, and bit-exact staged records (T in {1,2,7,16}, dense and
+# masked rows, FP32/FP16 states), plus a width validation rejection.
+ninfer_add_op_test(ninfer_gated_delta_product_replay_record_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_product_replay_record.cpp"
+  LIBRARIES ninfer_ops)
+
+# GDP replay-fold equivalence: fold-from-records reproduces the direct path's
+# final state per layer (full/partial commits, in-place rows, zero-commit
+# no-op, untouched slots), plus plan validation rejections.
+ninfer_add_op_test(ninfer_gated_delta_product_replay_fold_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_product_replay_fold.cpp"
+  LIBRARIES ninfer_ops)
+
 # GDP long-T prefill: direct kernel vs FP64 oracle across T in
 # {1,2,4,8,15,16,17,64,256}, a NemoChonk-width case, and kernel-vs-kernel
 # split-continuity at T=2048.
