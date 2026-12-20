@@ -1,7 +1,7 @@
 # NemoChonk (`nemochonk`) model
 
-Status: **config/pattern binding, text converter, and real-subset structural
-census landed (S1–S4)**. This page is the
+Status: **config/pattern binding, text converter, real-subset structural
+census, and parameter binding landed (S1–S7a)**. This page is the
 mathematical authority for the `src/models/nemochonk` binding and
 `tools/convert/nemochonk.py` converter, following the structure of
 `inkling2-model.md`. Tracking: `agents/nemocronk` #79 (P1.1); companion
@@ -194,6 +194,18 @@ guards: `gdp.n_qk_heads == gdp.n_v_heads` (single `gdp_heads`), and
 top-level `hidden_dim` (12288) is the dense-FFN hidden width, not `dim`
 (3072); top-level `norm_eps` feeds the `rms_norm_eps` alias — `dsa.norm_eps`
 is never read.
+
+Parameter binding (S7a, `src/models/nemochonk/model.h`/`load.cpp`):
+`expected_parameters(Config)` is the C++ census mirroring the converter's
+`_expected` allowlist (direct tensors, both stacked MXFP4 banks per MoE
+layer; `qscale_weight` mates excluded), and `bind_parameters(Binder, Config)`
+binds every entry (MXFP4 banks and FP32 router biases by exact format) into
+structured per-layer `ParameterReference`s. Structural only: nothing is
+materialized, there is no Engine arm or forward path yet, and the GDP
+householder multiple is recorded as censused shape with its axis
+UNVERIFIED. The host test pins the census against the converter's own
+`Model.parameters` over the toy checkpoint (95 parameters, 4 banks) and the
+Binder refusals (shape mismatch, missing binding).
 
 | Family | Source | Emitted | Dropped | Refused |
 |---|---|---|---|---|
