@@ -98,10 +98,84 @@ def parse_pattern(pattern: str) -> list[tuple[int, str | None, str | None]]:
     return layers
 
 
+_NESTED_BLOCKS = ("gdp", "moe", "dsa", "residual")
+
+
+def _is_nested_params(source: Mapping) -> bool:
+    """True for the nested Mistral params.json schema (block keys or top-level ``dim``).
+
+    Keyed on shape, not values: a malformed nested file (``gdp: null``) still enters
+    flatten and refuses by dotted path instead of falling to the flat ``hidden_size``
+    error.
+    """
+    return "dim" in source or any(key in source for key in _NESTED_BLOCKS)
+
+
+def _leaf(source: Mapping, path: str):
+    """Walk a dotted nested path; refusals name the nested path, not a flat key."""
+    node = source
+    for part in path.split("."):
+        if not isinstance(node, Mapping) or part not in node:
+            raise NemochonkError(f"{path}: missing in nested params")
+        node = node[part]
+    return node
+
+
+def _flatten_nested_params(source: Mapping) -> dict:
+    """Nested Mistral params.json -> the flat source dict ``text_config`` consumes.
+
+    Every value is read from its named leaf (S4 census, maintainer doc); nothing is
+    inferred. ``rms_norm_eps`` is not set here — top-level ``norm_eps`` passes through
+    and the existing alias canonicalizes it. Extra nested leaves are ignored.
+    """
+    if "hidden_size" in source:
+        raise NemochonkError(
+            "source config: both flat (hidden_size) and nested (dim/blocks) keys "
+            "present; refusing to guess"
+        )
+    gdp_dk = _leaf(source, "gdp.qk_head_dim")
+    gdp_dv = _leaf(source, "gdp.v_head_dim")
+    conv = _leaf(source, "gdp.conv_kernel_size")
+    house = _leaf(source, "gdp.num_householder")
+    qk_heads = _leaf(source, "gdp.n_qk_heads")
+    v_heads = _leaf(source, "gdp.n_v_heads")
+    if qk_heads != v_heads:
+        raise NemochonkError(
+            f"gdp heads: n_qk_heads={qk_heads!r} != n_v_heads={v_heads!r}; "
+            "converter has one gdp_heads"
+        )
+    return {
+        "hidden_size": _leaf(source, "dim"),
+        "vocab_size": _leaf(source, "vocab_size"),
+        "norm_eps": _leaf(source, "norm_eps"),
+        "streams": _leaf(source, "residual.wide_residual.num_residuals"),
+        "gdp_heads": qk_heads,
+        "gdp_dk": gdp_dk,
+        "gdp_dv": gdp_dv,
+        "gdp_conv_kernel": conv,
+        "gdp_householder": house,
+        "mqa_q_heads": _leaf(source, "n_heads"),
+        "mqa_kv_heads": _leaf(source, "n_kv_heads"),
+        "mqa_head_dim": _leaf(source, "head_dim"),
+        "indexer_heads": _leaf(source, "dsa.n_heads"),
+        "indexer_dim": _leaf(source, "dsa.head_dim"),
+        "indexer_topk": _leaf(source, "dsa.topk"),
+        "experts": _leaf(source, "moe.num_experts"),
+        "experts_per_token": _leaf(source, "moe.num_experts_per_tok"),
+        "moe_latent": _leaf(source, "moe.expert_latent_dim"),
+        "ffn_hidden": _leaf(source, "moe.expert_hidden_dim"),
+        "dense_hidden": _leaf(source, "hidden_dim"),
+        "routed_scale": _leaf(source, "moe.routed_scale"),
+        "hybrid_layer_pattern": _leaf(source, "hybrid_layer_pattern"),
+    }
+
+
 def text_config(source: Mapping) -> dict:
     """Map a checkpoint-side config to the emitted contract of ``config.h`` (``config.cpp`` reads it back)."""
     if not isinstance(source, Mapping):
         raise NemochonkError("source config: expected an object")
+    if _is_nested_params(source):
+        source = _flatten_nested_params(source)
     streams = source.get("streams", 3)
     if type(streams) is not int:
         raise NemochonkError("streams: expected a positive integer")

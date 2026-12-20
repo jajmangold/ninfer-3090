@@ -44,6 +44,10 @@ class SafetensorsSource:
         self.path = Path(path)
         self.root = self.path if self.path.is_dir() else self.path.parent
         config_path = self.root / "config.json"
+        if not config_path.is_file():
+            # Nested-schema checkpoints (e.g. Mistral params.json) carry no flat
+            # config.json; config.json still wins whenever both files exist.
+            config_path = self.root / "params.json"
         self.config = (
             json.loads(config_path.read_text()) if config_path.is_file() else {}
         )
