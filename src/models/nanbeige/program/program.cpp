@@ -534,6 +534,15 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                                                options_.prefill_chunk > 0 ? options_.prefill_chunk - 1 : 0U,
                                                static_cast<std::uint32_t>(Forward::kMaxMultiLogitsColumns) - 1});
                 if (adaptive_draft_length() && st.spec_len > 0) { kmax = std::min(kmax, st.spec_len); }
+                // NINFER_NB_FIXED_DRAFT=k caps the draft width regardless of the adaptive
+                // policy (verify-width sweep knob; unset or invalid = no cap).
+                static const std::uint32_t fixed_draft_cap = [] {
+                    const char* v = std::getenv("NINFER_NB_FIXED_DRAFT");
+                    return (v != nullptr && *v >= '1' && *v <= '9')
+                               ? static_cast<std::uint32_t>(std::atoi(v))
+                               : 0U;
+                }();
+                if (fixed_draft_cap > 0) { kmax = std::min(kmax, fixed_draft_cap); }
                 if (kmax > 0) {
                     const auto t0 = Clock::now();
                     work.drafts = st.drafter->draft(std::span<const TokenId>(st.lane.history),
