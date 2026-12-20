@@ -1,7 +1,8 @@
 # NemoChonk (`nemochonk`) model
 
-Status: **config/pattern binding landed; converter pending**. This page is the
-mathematical authority for the planned `src/models/nemochonk` binding and
+Status: **config/pattern binding, text converter, and real-subset structural
+census landed (S1–S4)**. This page is the
+mathematical authority for the `src/models/nemochonk` binding and
 `tools/convert/nemochonk.py` converter, following the structure of
 `inkling2-model.md`. Tracking: `agents/nemocronk` #79 (P1.1); companion
 contracts and the SM70 prototype measurements live in that repo
@@ -168,6 +169,42 @@ validation. This is the planes-in-one-tensor emission shape (NVFP4
 precedent), semantically identical to contiguous per-layer banks.
 Scale addressing in C++ is x1 per group (1-byte scales); the generic
 x2 fallthrough used by FP16-scale layouts must not apply.
+
+## Structural conversion census (S4, 2026-12-20)
+
+Real-subset conversion executed host-CPU (`--device cpu`, recipe
+`nemochonk_direct`, default 32 GB file sharding, 920.3 s) from
+`/srv/nvme-data/nemochonk-partial/subset.safetensors` (58,504 tensors) to a
+57,912,083,712-byte payload in 2 files (1,112 objects). Structural
+acceptance only; no correctness-vs-reference claim (#68 owner call pending).
+The bulk artifact was deleted after readback; the S4 report holds the
+numbers.
+
+Source-config census: no `config.json`/`params.json` sits beside the subset
+(only `manifest.json` + `subset.safetensors`); the real nested
+`mistralai/NemoChonk-Nano-95B-A7B-Preview` `params.json` (fetched
+2026-12-20) was translated in scratch to the converter's flat schema — 19
+mechanical leaf aliases, 0 guessed fields, converter code unchanged. Every
+translated value is confirmed or refused by the converter's eager
+shape/dtype validation over all 58,504 header entries. Ambiguity guards:
+`gdp.n_qk_heads == gdp.n_v_heads` (single `gdp_heads`), and top-level
+`hidden_dim` (12288) is the dense-FFN hidden width, not `dim` (3072).
+
+| Family | Source | Emitted | Dropped | Refused |
+|---|---|---|---|---|
+| direct BF16 | 1028 | 1028 | 0 | 0 |
+| direct F32 (`router_biases`) | 28 | 28 | 0 | 0 |
+| `qscale_weight` F32 | 104 | 0 | 104 | 0 |
+| routed-expert U8 (`experts.*`) | 57344 | 56 banks (28 layers x w1/w2) | 0 | 0 |
+| vision / MTP | 0 (absent in subset) | — | — | — |
+
+Accounting: 1056 + 104 + 57344 = 58,504. Per-tensor SHA-256 of all 1,056
+direct tensors (9,996,280,254 bytes): byte-identical source vs artifact.
+MoE planes: streaming SHA-256 of artifact code/scale planes vs concatenated
+checkpoint bytes in expert order — 56/56 banks identical, 47,915,728,896
+bytes compared (code 45,097,156,608 + scale 2,818,572,288; inter-plane gaps
+zero). Full-checkpoint census (vision/MTP tensors) remains owed; subset
+structural acceptance is the S4 deliverable.
 
 ## Open decisions blocking acceptance
 
