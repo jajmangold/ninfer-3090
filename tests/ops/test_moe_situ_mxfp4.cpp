@@ -279,7 +279,7 @@ void test_refusals() {
 int main() {
     if (t::cuda_unavailable()) {
         std::printf("SKIP: no CUDA device\n");
-        return 0;
+        return 77;
     }
     {
         cudaDeviceProp prop{};
