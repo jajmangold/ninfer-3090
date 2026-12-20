@@ -1,11 +1,15 @@
 # NemoChonk (`nemochonk`) model
 
 Status: **config/pattern binding, text converter, real-subset structural
-census, parameter binding, and Engine dispatch recognition landed
-(S1–S7b)**. S7b: `is_nemochonk(Reader)` + registry pair
+census, parameter binding, Engine dispatch recognition, and the #77
+merge landed (S1–S8a)**. S7b: `is_nemochonk(Reader)` + registry pair
 (`Architecture::NemoChonk`) route a NemoChonk artifact to an explicit
-refusal — no Engine materialization/forward yet (S8 gated on residency
-decision, #77 merge, and #68). This page is the
+refusal. S8 prep merged `feature/77-moe-situ-mxfp4` (moe_situ MXFP4
+consumer + bank binding + F1 scrub) into this branch; S8a binds a real
+converter-emitted toy artifact (`toy_artifact.ninfer` fixture) through
+`bind_parameters` — the D-033 falsifier passes unchanged. Still no
+Engine materialization/forward (S8 gated on residency decision and
+#68). This page is the
 mathematical authority for the `src/models/nemochonk` binding and
 `tools/convert/nemochonk.py` converter, following the structure of
 `inkling2-model.md`. Tracking: `agents/nemocronk` #79 (P1.1); companion
