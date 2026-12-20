@@ -10,10 +10,20 @@
 //     census must succeed and reference every parameter.
 //  3. Refusals: a config whose bank shape disagrees with the artifact, and
 //     an artifact missing one binding, both throw ArtifactError.
+//  4. Slice S8a (#79, D-033 falsifier): bind_parameters over a real
+//     converter-emitted artifact (tests/fixtures/nemochonk/toy_artifact.ninfer,
+//     generated via nemochonk_fixture.write -> build_model ->
+//     nemochonk_direct -> convert(device="cpu")) must succeed with the
+//     config parsed from the artifact's own components.text.config, carry
+//     the census name/shape set, exact mxfp4/mxfp4_planes_v1 banks and
+//     exact-FP32 router_biases, and demand the same layer-0 bank objects
+//     as bind_moe_layer_weights (#77 S4). No census fix is applied here:
+//     a refusal reopens S7a per D-033 rather than weakening this case.
 
 #include "artifact/binder.h"
 #include "artifact/schema.h"
 #include "models/nemochonk/config.h"
+#include "models/nemochonk/load.h"
 #include "models/nemochonk/model.h"
 
 #include <algorithm>
@@ -240,6 +250,133 @@ int main() {
             threw = true;
         }
         check(threw, "missing binding is refused");
+    }
+
+    // 4. Real converter-emitted artifact (D-033 falsifier): config comes
+    //    from the artifact itself, not the JSON fixture. Exact-format
+    //    demands inside bind_parameters/Binder already refuse a non-MXFP4
+    //    bank or non-FP32 router_biases; the checks below additionally
+    //    pin the stored format/layout strings and geometry enums, and
+    //    every bound shape against the census fixture.
+    {
+        const auto real_entry = fixture_dir / "toy_artifact.ninfer";
+        check(std::filesystem::exists(real_entry), "real converter toy artifact fixture present");
+        try {
+            ninfer::artifact::Reader reader(real_entry);
+            const Config real_config =
+                parse_config(reader.directory().component("text").config);
+            check(real_config.pattern == config.pattern && real_config.experts == config.experts &&
+                      real_config.moe_latent == config.moe_latent &&
+                      real_config.ffn_hidden == config.ffn_hidden,
+                  "artifact-embedded config matches the text_config fixture dims");
+            ninfer::artifact::Binder binder(reader);
+            const BoundParameters real_bound = bind_parameters(binder, real_config);
+            check(real_bound.references.size() == 95, "real artifact binds exactly 95 references");
+            check(real_bound.references.size() == census.size(),
+                  "real artifact reference count equals census size");
+            {
+                std::set<std::string> got, want;
+                for (const auto& r : real_bound.references) { got.insert(r.name); }
+                for (const auto& c : census) { want.insert(c.name); }
+                check(got == want, "real artifact name set equals census name set");
+            }
+            const auto find_ref = [&](const std::string& name) {
+                return std::find_if(real_bound.references.begin(), real_bound.references.end(),
+                                    [&](const auto& r) { return r.name == name; });
+            };
+            for (const auto& c : census) {
+                const auto it = find_ref(c.name);
+                check(it != real_bound.references.end() && it->shape == c.shape,
+                      ("real artifact bound shape matches census: " + c.name).c_str());
+            }
+            // (b) Exact formats survive real emission.
+            int banks_checked = 0;
+            for (const auto& c : census) {
+                if (!c.bank) { continue; }
+                ++banks_checked;
+                const auto it = find_ref(c.name);
+                check(it != real_bound.references.end(), "census bank is bound from real artifact");
+                if (it == real_bound.references.end() || it->binding.parts.size() != 1) {
+                    check(false, ("bank binding is a single object: " + c.name).c_str());
+                    continue;
+                }
+                const auto handle = it->binding.parts.front().object;
+                const auto& tensor = reader.directory().tensor(handle);
+                const auto& geometry = reader.geometry(handle);
+                check(tensor.format == "mxfp4" && tensor.layout == "mxfp4_planes_v1",
+                      ("bank stored as mxfp4/mxfp4_planes_v1: " + c.name).c_str());
+                check(geometry.format == ninfer::QType::MXFP4 &&
+                          geometry.layout == ninfer::QuantLayout::Mxfp4Planes,
+                      ("bank geometry is MXFP4/Mxfp4Planes: " + c.name).c_str());
+                check(it->residency == ninfer::artifact::Residency::Device,
+                      ("bank bound Device-resident: " + c.name).c_str());
+            }
+            check(banks_checked == 4, "real artifact check covered all 4 census MXFP4 banks");
+            for (const char* layer : {"0", "4"}) {
+                const std::string name =
+                    std::string("text/layers/") + layer + "/moe/router_biases";
+                const auto it = find_ref(name);
+                check(it != real_bound.references.end(), "router_biases bound from real artifact");
+                if (it == real_bound.references.end() || it->binding.parts.size() != 1) {
+                    check(false, ("router_biases binding is a single object: " + name).c_str());
+                    continue;
+                }
+                const auto handle = it->binding.parts.front().object;
+                const auto& tensor = reader.directory().tensor(handle);
+                const auto& geometry = reader.geometry(handle);
+                check(tensor.format == "fp32" && geometry.format == ninfer::QType::FP32,
+                      ("router_biases stored exact FP32: " + name).c_str());
+                check(it->shape == Shape{real_config.experts},
+                      ("router_biases shape is [experts]: " + name).c_str());
+            }
+            // (c) Cross-check vs #77's bind_moe_layer_weights on the same
+            //     Binder. Binding/Part have no operator==, so compare
+            //     field-wise (whole_object, elements, part object handle
+            //     + begin/end) plus name/shape/residency. ObjectHandle
+            //     itself is equality-comparable. bind_bank is not called:
+            //     it needs materialized views, which is GPU-side scope
+            //     already covered by test_nemochonk_mxfp4_bind.cpp.
+            std::vector<ninfer::artifact::ParameterReference> moe_refs;
+            const MoeLayerWeights moe =
+                bind_moe_layer_weights(binder, 0, real_config, moe_refs);
+            check(moe_refs.size() == 2 && moe.w1 == 0 && moe.w2 == 1,
+                  "bind_moe_layer_weights demands exactly the two layer-0 banks");
+            const auto same_binding = [](const ninfer::artifact::ParameterReference& a,
+                                         const ninfer::artifact::ParameterReference& b) {
+                if (a.name != b.name || a.shape != b.shape || a.residency != b.residency ||
+                    a.binding.whole_object != b.binding.whole_object ||
+                    a.binding.elements != b.binding.elements ||
+                    a.binding.parts.size() != b.binding.parts.size()) {
+                    return false;
+                }
+                for (std::size_t i = 0; i < a.binding.parts.size(); ++i) {
+                    const auto& pa = a.binding.parts[i];
+                    const auto& pb = b.binding.parts[i];
+                    if (!(pa.object == pb.object) || pa.begin != pb.begin || pa.end != pb.end) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            const auto w1 = find_ref("text/layers/0/moe/experts/w1");
+            const auto w2 = find_ref("text/layers/0/moe/experts/w2");
+            check(w1 != real_bound.references.end() && w2 != real_bound.references.end(),
+                  "layer-0 banks present in bind_parameters references");
+            if (w1 != real_bound.references.end() && w2 != real_bound.references.end() &&
+                moe_refs.size() == 2) {
+                check(same_binding(*w1, moe_refs.at(moe.w1)),
+                      "layer-0 w1: bind_parameters and bind_moe_layer_weights demand the same object");
+                check(same_binding(*w2, moe_refs.at(moe.w2)),
+                      "layer-0 w2: bind_parameters and bind_moe_layer_weights demand the same object");
+                check(w1->shape == Shape{real_config.experts * real_config.ffn_hidden,
+                                         real_config.moe_latent} &&
+                          w2->shape == Shape{real_config.experts * real_config.moe_latent,
+                                             real_config.ffn_hidden},
+                      "layer-0 bank shapes are config-derived [E*ffn,latent]/[E*latent,ffn]");
+            }
+        } catch (const std::exception& e) {
+            check(false, (std::string("real converter artifact bind threw: ") + e.what()).c_str());
+        }
     }
 
     std::error_code ec;
