@@ -388,6 +388,12 @@ ninfer_add_op_test(ninfer_attention_rows_test
 ninfer_add_op_test(ninfer_inkling2_fp32_ops_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_fp32_ops.cpp"
   LIBRARIES ninfer_ops)
+# NemoChonk's MXFP4 relu2 experts on the moe_situ family (#77 S3) against the FP64 oracle of
+# nemochonk_moe_ref.h: full geometry at T in {1, 3, 16}, a uniform scale-byte sweep, the unweighted
+# entries route, and bank refusals.
+ninfer_add_op_test(ninfer_moe_situ_mxfp4_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_situ_mxfp4.cpp"
+  LIBRARIES ninfer_ops)
 # Inkling-2-Mini's DSpark drafter FP32 Ops (dspark_fp32.h) against FP64 oracles at the drafter's shapes.
 ninfer_add_op_test(ninfer_dspark_fp32_ops_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspark_fp32_ops.cpp"
