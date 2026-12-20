@@ -21,6 +21,7 @@ from .formats import (
     Fp8RowFormat,
     GgmlBlockFormat,
     GgmlExpertRecordFormat,
+    Mxfp4Format,
     Nvfp4Format,
     NumericFormat,
     QuantFormat,
@@ -68,6 +69,17 @@ class BlockScaleGeometry:
     scale_plane_offset: int
     scale_plane_bytes: int
     weight_divisor_offset: int
+    payload_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class Mxfp4Geometry:
+    n: int
+    k: int
+    groups_per_row: int
+    code_plane_bytes: int
+    scale_plane_offset: int
+    scale_plane_bytes: int
     payload_bytes: int
 
 
@@ -132,6 +144,11 @@ BLOCK_SCALE_K16_M128X4_V1 = Layout(
     256,
     frozenset(("nvfp4",)),
 )
+MXFP4_PLANES_V1 = Layout(
+    "mxfp4_planes_v1",
+    256,
+    frozenset(("mxfp4",)),
+)
 ROW_SCALE_V1 = Layout(
     "row_scale_v1",
     256,
@@ -149,6 +166,7 @@ LAYOUTS = MappingProxyType(
             CONTIGUOUS_LE_V1,
             ROW_SPLIT_K128_V1,
             BLOCK_SCALE_K16_M128X4_V1,
+            MXFP4_PLANES_V1,
             ROW_SCALE_V1,
             GGML_BLOCKS_V1,
             GGML_EXPERT_RECORD_V1,
@@ -279,6 +297,29 @@ def block_scale_geometry(
     )
 
 
+def mxfp4_geometry(
+    format: str | Mxfp4Format, shape: Sequence[int]
+) -> Mxfp4Geometry:
+    spec = _format(format)
+    if not isinstance(spec, Mxfp4Format):
+        raise ValueError("mxfp4_planes_v1 requires MXFP4")
+    n, k = _shape(shape, rank=2)
+    if k % spec.group_size != 0:
+        raise ValueError("mxfp4_planes_v1 requires K divisible by 32")
+    code_plane_bytes = n * k // 2
+    scale_plane_offset = align_up(code_plane_bytes, PLANE_ALIGNMENT)
+    scale_plane_bytes = n * k // spec.group_size
+    return Mxfp4Geometry(
+        n=n,
+        k=k,
+        groups_per_row=k // spec.group_size,
+        code_plane_bytes=code_plane_bytes,
+        scale_plane_offset=scale_plane_offset,
+        scale_plane_bytes=scale_plane_bytes,
+        payload_bytes=scale_plane_offset + scale_plane_bytes,
+    )
+
+
 def row_scale_geometry(
     format: str | Fp8RowFormat, shape: Sequence[int]
 ) -> RowScaleGeometry:
@@ -395,6 +436,10 @@ def encoded_size(
         if not isinstance(numeric_spec, Nvfp4Format):
             raise ValueError("block_scale_k16_m128x4_v1 requires NVFP4")
         return block_scale_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is MXFP4_PLANES_V1:
+        if not isinstance(numeric_spec, Mxfp4Format):
+            raise ValueError("mxfp4_planes_v1 requires MXFP4")
+        return mxfp4_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is ROW_SCALE_V1:
         if not isinstance(numeric_spec, Fp8RowFormat):
             raise ValueError("row_scale_v1 requires a row-scaled FP8 format")

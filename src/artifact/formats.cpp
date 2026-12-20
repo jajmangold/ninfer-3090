@@ -17,6 +17,7 @@ constexpr std::array kFormats = {
     std::pair{QType::Q8_G32_FP16, std::string_view{"q8_g32_fp16"}},
     std::pair{QType::T2_G128_FP16, std::string_view{"t2_g128_fp16"}},
     std::pair{QType::NVFP4, std::string_view{"nvfp4"}},
+    std::pair{QType::MXFP4, std::string_view{"mxfp4"}},
     std::pair{QType::FP8_E4M3FN_ROW_BF16, std::string_view{"fp8_e4m3fn_row_bf16"}},
     std::pair{QType::GGML_Q8_0, std::string_view{"ggml_q8_0"}},
     std::pair{QType::GGML_Q6_K, std::string_view{"ggml_q6_k"}},
@@ -62,6 +63,7 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::BlockScaleK16M128x4, std::string_view{"block_scale_k16_m128x4_v1"}},
     std::pair{QuantLayout::GgmlBlocks, std::string_view{"ggml_blocks_v1"}},
     std::pair{QuantLayout::GgmlExpertRecord, std::string_view{"ggml_expert_record_v1"}},
+    std::pair{QuantLayout::Mxfp4Planes, std::string_view{"mxfp4_planes_v1"}},
 };
 
 // Layouts a device may hold but an artifact may never declare. They are produced by a load-time

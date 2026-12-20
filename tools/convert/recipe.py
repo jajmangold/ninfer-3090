@@ -13,6 +13,7 @@ from tools.artifact.formats import (
     DirectFormat,
     Fp8RowFormat,
     GgmlBlockFormat,
+    Mxfp4Format,
     Nvfp4Format,
     get_format,
 )
@@ -70,6 +71,8 @@ def default_layout(format: str) -> str:
         return "row_scale_v1"
     if isinstance(kind, Nvfp4Format):
         return "block_scale_k16_m128x4_v1"
+    if isinstance(kind, Mxfp4Format):
+        return "mxfp4_planes_v1"
     if isinstance(kind, GgmlBlockFormat):
         return "ggml_blocks_v1"
     return "row_split_k128_v1"

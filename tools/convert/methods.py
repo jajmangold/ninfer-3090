@@ -298,7 +298,7 @@ def import_encoded(request: PrepareRequest) -> PreparedMethod:
     ggml = isinstance(get_format(request.target.format), GgmlBlockFormat)
     if (
         not ggml
-        and request.target.format not in ("nvfp4", "fp8_e4m3fn_row_bf16", "t2_g128_fp16")
+        and request.target.format not in ("nvfp4", "mxfp4", "fp8_e4m3fn_row_bf16", "t2_g128_fp16")
     ) or len(request.target.shape) != 2:
         raise ValueError("import_encoded requires a known encoded matrix target")
     _preflight(request, values=False)
