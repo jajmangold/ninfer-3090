@@ -21,7 +21,7 @@ binding), with a built-in 3-token MTP head.
 |---|---|---|
 | **[R]** | `mistral/Mistral5-NemoChonk-Preview` @ `16916ca`, `vllm/models/nemotron_shortcut/nvidia/` (`model.py`, `resid_fast.py`, `gdp.py`/`gdp_recur.py`, `moe/`, `sdsa/`) | every equation below; line numbers cited per section |
 | **[P]** | `mistralai/NemoChonk-Nano-95B-A7B-Preview` `params.json` (fetched 2026-12-17) | dimensions, layer pattern, subsystem counts |
-| **[C]** | checkpoint `subset.safetensors` header census (2026-12-20, partial: 44 of 72 layers, 58504 tensors) | tensor names, dtypes, per-family counts (table below) |
+| **[C]** | checkpoint `subset.safetensors` header census (2026-12-20: 55 GB, all 44 physical layers, 58504 tensors; vision/MTP tensors absent) | tensor names, dtypes, per-family counts (table below) |
 | **[W]** | `agents/nemocronk` `docs/WIDE_RESIDUAL.md` | wide-residual equations + layer-5 worked values (re-verified from [C]) |
 
 ## Shape
@@ -29,7 +29,7 @@ binding), with a built-in 3-token MTP head.
 | Quantity | Value |
 |---|---|
 | hidden H / vocab | 3072 / 262144 |
-| sublayers | 72 (pattern below): GDP 32, MQA 8, MoE 28, dense FFN 4 |
+| sublayers / physical layers | 72 pattern slots in 44 physical layers (grouping rule below): GDP 32, MQA 8, MoE 28, dense FFN 4 |
 | residual streams | 3 FP32 streams `[T,3,H]`, all initialized to the embedding |
 | RMSNorm eps | 1e-5 everywhere (`params.json` `norm_eps`) |
 | GDP | 24 qk heads / 24 v heads, Dk 128, Dv 64, conv kernel 4, 3 Householder updates, softplus decay, Mamba2 output gate |
@@ -47,6 +47,16 @@ M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-
 Census: `M`×32 (GDP), `*`×8 (MQA), `E`×28 (MoE), `-`×4 (dense FFN). The
 binding must parse the pattern from config — Nemotron-family follow-ups
 will differ — and reject unknown symbols.
+
+Grouping rule (verified against the checkpoint tensor census [C]): the
+pattern is 72 sublayer *slots* in execution order. An `M`/`*` slot opens a
+physical layer named by its slot index; a following `E` slot joins that
+layer as its MoE FFN sublayer; a `-` slot is a standalone dense-FFN layer
+named by its slot index. Hence 44 physical layers (indices 0..71 with gaps
+at `E` slots, which own no tensors), each holding an attention sublayer
+(GDP/MQA), an FFN sublayer (MoE/dense), or — for the 12 `M` layers not
+followed by `E` — attention only. Connections follow the sublayer:
+`attention_connection` on M/`*` layers, `ffn_connection` on E/`-` layers.
 
 ## Forward, in order
 
@@ -109,9 +119,9 @@ needs a SIMT/FP32 route (largest open design item; see
 
 ## Checkpoint tensor map ([C], subset census 2026-12-20)
 
-Subset holds 44/72 layers (58,504 tensors: BF16 1028, F32 132, U8 57344).
-Counts below are per present layer kind (full model: GDP 32 / MQA 8 / MoE 28
-/ dense 4):
+Subset holds all 44 physical layers (58,504 tensors: BF16 1028, F32 132,
+U8 57344). Counts below are full-model counts (GDP 32 / MQA 8 / MoE 28 /
+dense 4 sublayers):
 
 | Family | Per kind | Contents |
 |---|---|---|
