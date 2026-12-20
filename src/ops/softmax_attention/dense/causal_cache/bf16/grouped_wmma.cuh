@@ -175,28 +175,6 @@ __launch_bounds__(S::kLaunchBoundThreads, 2) __global__
             constexpr int KGroup = KB == 4 ? 32 : 64, VGroup = VB == 4 ? 32 : 64;
             const std::int8_t* kblk = cache_k_i8 + paged_kv_element_offset<KRow, G::KVHeads>(page, kv_head, k0 & kPagedKVPageMask, 0);
             const std::int8_t* vblk = cache_v_i8 + paged_kv_element_offset<VRow, G::KVHeads>(page, kv_head, k0 & kPagedKVPageMask, 0);
-            const auto fetch16 = []<int Bits>(const std::int8_t* row, int d, unsigned* w, std::integral_constant<int, Bits>) {
-                if constexpr (Bits == 4) {
-                    const uint2 p = *reinterpret_cast<const uint2*>(row + d / 2);
-                    const unsigned in[2] = {p.x, p.y};
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-#pragma unroll
-                        for (int qq = 0; qq < 2; ++qq) {
-                            unsigned r = 0;
-#pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                const unsigned nib = (in[h] >> (4 * (4 * qq + j))) & 0xFu;
-                                r |= (static_cast<unsigned>(static_cast<int>(nib ^ 8u) - 8) & 0xFFu) << (8 * j);
-                            }
-                            w[2 * h + qq] = r;
-                        }
-                    }
-                } else {
-                    const int4 p = *reinterpret_cast<const int4*>(row + d);
-                    w[0] = p.x; w[1] = p.y; w[2] = p.z; w[3] = p.w;
-                }
-            };
             constexpr int VecI8 = D / 16;
             for (int chunk = tid; chunk < KT * VecI8; chunk += Threads) {
                 const int key_l = chunk / VecI8;
@@ -204,24 +182,11 @@ __launch_bounds__(S::kLaunchBoundThreads, 2) __global__
                 uint4 k0v = make_uint4(0, 0, 0, 0), k1v = k0v, v0v = k0v, v1v = k0v;
                 if (k0 + key_l < end) {
                     const int slot = (k0 + key_l) & kPagedKVPageMask;
-                    const float ks = __half2float(cache_k_scales[paged_kv_element_offset<D / KGroup, G::KVHeads>(page, kv_head, slot, d / KGroup)]);
-                    const float vs = __half2float(cache_v_scales[paged_kv_element_offset<D / VGroup, G::KVHeads>(page, kv_head, slot, d / VGroup)]);
-                    unsigned kw[4], vw[4];
-                    fetch16(kblk + key_l * KRow, d, kw, std::integral_constant<int, KB>{});
-                    fetch16(vblk + key_l * VRow, d, vw, std::integral_constant<int, VB>{});
+                    const __half ks = cache_k_scales[paged_kv_element_offset<D / KGroup, G::KVHeads>(page, kv_head, slot, d / KGroup)];
+                    const __half vs = cache_v_scales[paged_kv_element_offset<D / VGroup, G::KVHeads>(page, kv_head, slot, d / VGroup)];
                     unsigned ko[8], vo[8];
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const int i0 = 2 * j, i1 = 2 * j + 1;
-                        const auto kb0 = static_cast<std::int8_t>(kw[i0 >> 2] >> ((i0 & 3) * 8));
-                        const auto kb1 = static_cast<std::int8_t>(kw[i1 >> 2] >> ((i1 & 3) * 8));
-                        const auto vb0 = static_cast<std::int8_t>(vw[i0 >> 2] >> ((i0 & 3) * 8));
-                        const auto vb1 = static_cast<std::int8_t>(vw[i1 >> 2] >> ((i1 & 3) * 8));
-                        const __half2 kh = __floats2half2_rn(static_cast<float>(kb0) * ks, static_cast<float>(kb1) * ks);
-                        const __half2 vh = __floats2half2_rn(static_cast<float>(vb0) * vs, static_cast<float>(vb1) * vs);
-                        ko[j] = *reinterpret_cast<const unsigned*>(&kh);
-                        vo[j] = *reinterpret_cast<const unsigned*>(&vh);
-                    }
+                    dequant16_half2<KB>(kblk + key_l * KRow, d, __half2half2(ks), ko);
+                    dequant16_half2<VB>(vblk + key_l * VRow, d, __half2half2(vs), vo);
                     k0v = make_uint4(ko[0], ko[1], ko[2], ko[3]);
                     k1v = make_uint4(ko[4], ko[5], ko[6], ko[7]);
                     v0v = make_uint4(vo[0], vo[1], vo[2], vo[3]);
