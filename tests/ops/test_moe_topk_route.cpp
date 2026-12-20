@@ -211,6 +211,10 @@ int run_rejections() {
 } // namespace
 
 int main() {
+    if (ninfer::test::cuda_unavailable()) {
+        std::printf("SKIP: no CUDA device\n");
+        return 77;
+    }
     int failures = 0;
     failures += run_case("moe-topk nemo", 4, 512, 10, 101, 3.16f, 1e-20f, true, false);
     failures += run_case("moe-topk nemo-pad", 5, 512, 10, 102, 3.16f, 1e-20f, true, true);
