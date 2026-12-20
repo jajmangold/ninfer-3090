@@ -75,6 +75,19 @@ ninfer_add_op_test(ninfer_cooperative_kernels_env_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cooperative_kernels_env.cpp"
   LIBRARIES ninfer_core)
 
+# Host-only: the GatedDeltaProduct FP64 oracle (NemoChonk GDP: Dk=128, Dv=64, three
+# Householder updates per token) against hand-computed goldens, split-continuity and
+# degenerate-input identities, plus the checked-in flash-linear-attention vectors.
+ninfer_add_op_test(ninfer_gated_delta_product_test NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_product.cpp")
+
+# GDP long-T prefill: direct kernel vs FP64 oracle across T in
+# {1,2,4,8,15,16,17,64,256}, a NemoChonk-width case, and kernel-vs-kernel
+# split-continuity at T=2048.
+ninfer_add_op_test(ninfer_gated_delta_product_prefill_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_product_prefill.cpp"
+  LIBRARIES ninfer_ops)
+
 # Host-only: the GatedDeltaNet head map in the FP64 oracle. The tiled map (value head h reads key
 # head h % Hqk, Qwen3.8-Flash-Next) on 16 q/k heads equals, bit for bit, the blocked map on q/k
 # tiled to one head per value head.

@@ -119,6 +119,39 @@ __device__ __forceinline__ RawGatePair load_record_gate(const uint2* gate, std::
     return {bits, __uint_as_float(bits.x), __uint_as_float(bits.y)};
 }
 
+// Gated DeltaProduct (NemoChonk GDP) transition: the decay is applied once per
+// token by apply_gdp_decay, then each of the num_householder (k, beta)
+// sub-steps corrects the state without any further decay. This matches the
+// pinned reference (FLA naive_recurrent_gated_delta_product): the GDN form
+// `beta * (v - alpha * partial)` with its in-delta alpha does NOT apply here.
+__device__ __forceinline__ void apply_gdp_decay(float (&state)[kDvPerWarp][kQkPerLane],
+                                               float g) {
+    const float alpha = expf(g);
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { state[r][c] *= alpha; }
+    }
+}
+
+__device__ __forceinline__ void apply_gdp_update(float (&state)[kDvPerWarp][kQkPerLane],
+                                                 const float (&key)[kQkPerLane],
+                                                 float v_local, float beta) {
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+        float partial = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { partial += state[r][c] * key[c]; }
+        partial = warp_sum<kWarpSize>(partial);
+
+        const float v_r   = __shfl_sync(0xffffffff, v_local, r, kWarpSize);
+        const float delta = beta * (v_r - partial);
+
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { state[r][c] += delta * key[c]; }
+    }
+}
+
 __device__ __forceinline__ void apply_gdn_transition(float (&state)[kDvPerWarp][kQkPerLane],
                                                      const float (&key)[kQkPerLane], float v_local,
                                                      float g, float beta) {
@@ -304,6 +337,166 @@ struct DirectAccess {
     __device__ __forceinline__ __nv_bfloat16* output_ptr(const RecurrentCoordinates& coord,
                                                          std::int32_t token) const {
         return out + (column(coord, token) * heads.H_v + coord.value_head) * kStateDim;
+    }
+};
+
+// Gated DeltaProduct direct access. Dk stays kStateDim (both known models use
+// 128); the value-head dimension is runtime `dv_dim` rows (NemoChonk: 64) and
+// the Q/K head count is shared with the value heads' map. k/v/beta fan out
+// over `num_householder` sub-steps per token while q/g/out stay per token:
+// sub-step j of token t sits at column (t * num_householder + j).
+template <class StateT = float, GdnHeadMap Map = GdnHeadMap::Blocked>
+struct GdpDirectAccess {
+    const __nv_bfloat16* q;
+    const __nv_bfloat16* k;
+    const __nv_bfloat16* v;
+    const float* g;
+    const float* beta;
+    const StateT* state_read;
+    StateT* state_write;
+    __nv_bfloat16* out;
+    head_map<Map> heads;
+    std::int32_t width;
+    std::int32_t dv_dim;
+    std::int32_t num_householder;
+    float scale;
+
+    __device__ __forceinline__ RecurrentCoordinates coordinates() const {
+        return make_coordinates(0, 0, static_cast<std::int32_t>(blockIdx.z), heads);
+    }
+
+    __device__ __forceinline__ std::int64_t step(std::int32_t token, std::int32_t sub) const {
+        return static_cast<std::int64_t>(token) * num_householder + sub;
+    }
+
+    __device__ __forceinline__ const StateT*
+    state_read_base(const RecurrentCoordinates& coord) const {
+        return state_read + static_cast<std::int64_t>(coord.value_head) * kStateDim * dv_dim;
+    }
+
+    __device__ __forceinline__ StateT* state_write_base(const RecurrentCoordinates& coord) const {
+        return state_write + static_cast<std::int64_t>(coord.value_head) * kStateDim * dv_dim;
+    }
+
+    __device__ __forceinline__ const __nv_bfloat16* key_ptr(const RecurrentCoordinates& coord,
+                                                            std::int32_t token,
+                                                            std::int32_t sub) const {
+        return k + (step(token, sub) * heads.H_qk + coord.qk_head) * kStateDim;
+    }
+
+    __device__ __forceinline__ const __nv_bfloat16* value_ptr(const RecurrentCoordinates& coord,
+                                                              std::int32_t token,
+                                                              std::int32_t sub) const {
+        return v + (step(token, sub) * heads.H_v + coord.value_head) * dv_dim;
+    }
+
+    __device__ __forceinline__ float beta_at(const RecurrentCoordinates& coord,
+                                             std::int32_t token, std::int32_t sub) const {
+        return beta[step(token, sub) * heads.H_v + coord.value_head];
+    }
+
+    __device__ __forceinline__ float decay_at(const RecurrentCoordinates& coord,
+                                              std::int32_t token) const {
+        return g[static_cast<std::int64_t>(token) * heads.H_v + coord.value_head];
+    }
+
+    __device__ __forceinline__ const __nv_bfloat16* query_ptr(const RecurrentCoordinates& coord,
+                                                              std::int32_t token) const {
+        return q + (static_cast<std::int64_t>(token) * heads.H_qk + coord.qk_head) * kStateDim;
+    }
+
+    __device__ __forceinline__ __nv_bfloat16* output_ptr(const RecurrentCoordinates& coord,
+                                                         std::int32_t token) const {
+        return out + (static_cast<std::int64_t>(token) * heads.H_v + coord.value_head) * dv_dim;
+    }
+};
+
+// Gated DeltaProduct batch update: one token for each of B independent state-pool
+// slots (decode / speculative-verify width). q is [Dk,Hqk,1,B],
+// k [Dk,Hqk,nh,B], v [Dv,Hv,nh,B], g [Hv,1,B], beta [Hv,nh,B],
+// out [Dv,Hv,1,B]; states are [Dv,Dk,Hv,Slots]. Sub-step j of batch row b sits
+// at column (b * num_householder + j).
+template <class StateT = float, GdnHeadMap Map = GdnHeadMap::Blocked>
+struct GdpBatchUpdateAccess {
+    const __nv_bfloat16* q;
+    const __nv_bfloat16* k;
+    const __nv_bfloat16* v;
+    const float* g;
+    const float* beta;
+    const StateT* states_read;
+    StateT* states_write;
+    const std::int32_t* source_state_slots;
+    const std::int32_t* destination_state_slots;
+    __nv_bfloat16* out;
+    head_map<Map> heads;
+    std::int64_t state_slot_stride;
+    std::int32_t dv_dim;
+    std::int32_t num_householder;
+    float scale;
+
+    __device__ __forceinline__ RecurrentCoordinates coordinates() const {
+        return make_coordinates(static_cast<std::int32_t>(blockIdx.y), 0,
+                                static_cast<std::int32_t>(blockIdx.z), heads);
+    }
+
+    __device__ __forceinline__ std::int64_t column(const RecurrentCoordinates& coord,
+                                                   std::int32_t token) const {
+        (void)token;
+        return coord.batch;
+    }
+
+    __device__ __forceinline__ std::int64_t step(const RecurrentCoordinates& coord,
+                                                 std::int32_t sub) const {
+        return static_cast<std::int64_t>(coord.batch) * num_householder + sub;
+    }
+
+    __device__ __forceinline__ const StateT*
+    state_read_base(const RecurrentCoordinates& coord) const {
+        return states_read +
+               static_cast<std::int64_t>(source_state_slots[coord.batch]) * state_slot_stride +
+               static_cast<std::int64_t>(coord.value_head) * dv_dim * kStateDim;
+    }
+
+    __device__ __forceinline__ StateT* state_write_base(const RecurrentCoordinates& coord) const {
+        return states_write +
+               static_cast<std::int64_t>(destination_state_slots[coord.batch]) * state_slot_stride +
+               static_cast<std::int64_t>(coord.value_head) * dv_dim * kStateDim;
+    }
+
+    __device__ __forceinline__ const __nv_bfloat16* key_ptr(const RecurrentCoordinates& coord,
+                                                            std::int32_t token,
+                                                            std::int32_t sub) const {
+        (void)token;
+        return k + (step(coord, sub) * heads.H_qk + coord.qk_head) * kStateDim;
+    }
+
+    __device__ __forceinline__ const __nv_bfloat16* value_ptr(const RecurrentCoordinates& coord,
+                                                              std::int32_t token,
+                                                              std::int32_t sub) const {
+        (void)token;
+        return v + (step(coord, sub) * heads.H_v + coord.value_head) * dv_dim;
+    }
+
+    __device__ __forceinline__ float beta_at(const RecurrentCoordinates& coord,
+                                             std::int32_t token, std::int32_t sub) const {
+        (void)token;
+        return beta[step(coord, sub) * heads.H_v + coord.value_head];
+    }
+
+    __device__ __forceinline__ float decay_at(const RecurrentCoordinates& coord,
+                                              std::int32_t token) const {
+        (void)token;
+        return g[static_cast<std::int64_t>(coord.batch) * heads.H_v + coord.value_head];
+    }
+
+    __device__ __forceinline__ const __nv_bfloat16* query_ptr(const RecurrentCoordinates& coord,
+                                                              std::int32_t token) const {
+        return q + (column(coord, token) * heads.H_qk + coord.qk_head) * kStateDim;
+    }
+
+    __device__ __forceinline__ __nv_bfloat16* output_ptr(const RecurrentCoordinates& coord,
+                                                         std::int32_t token) const {
+        return out + (column(coord, token) * heads.H_v + coord.value_head) * dv_dim;
     }
 };
 
@@ -673,6 +866,30 @@ run_recurrent_sequence(float (&state)[kDvPerWarp][kQkPerLane], const Access& acc
     }
 }
 
+template <bool NormalizeInputs, class Effects, class Access>
+__device__ __forceinline__ void
+run_gdp_sequence(float (&state)[kDvPerWarp][kQkPerLane], const Access& access,
+                 const RecurrentCoordinates& coord, std::int32_t valid) {
+    for (std::int32_t token = 0; token < valid; ++token) {
+        apply_gdp_decay(state, access.decay_at(coord, token));
+        for (std::int32_t sub = 0; sub < access.num_householder; ++sub) {
+            RawQkLane key = load_raw_qk_lane(access.key_ptr(coord, token, sub), coord.dqk_base);
+            normalize_qk_lane<NormalizeInputs>(key.value, coord.lane);
+            const RawValueLane value =
+                load_value_lane(access.value_ptr(coord, token, sub), coord.lane, coord.dv_base);
+            apply_gdp_update(state, key.value, value.value, access.beta_at(coord, token, sub));
+        }
+        Effects::template publish_output<NormalizeInputs>(state, access, coord, token);
+    }
+}
+
+template <bool NormalizeInputs, class Access>
+__device__ __forceinline__ void
+run_gdp_recurrent_sequence(float (&state)[kDvPerWarp][kQkPerLane], const Access& access,
+                           const RecurrentCoordinates& coord, std::int32_t valid) {
+    run_gdp_sequence<NormalizeInputs, OutputEffects>(state, access, coord, valid);
+}
+
 template <class Access>
 __device__ __forceinline__ void zero_output_suffix(const Access& access,
                                                    const RecurrentCoordinates& coord,
@@ -699,6 +916,295 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     __align__(16) float state[kDvPerWarp][kQkPerLane];
     load_state_tile(state, access.state_read_base(coord), coord);
     run_recurrent_sequence<NormalizeInputs, OutputEffects>(state, access, coord, width);
+    store_state_tile(state, access.state_write_base(coord), coord);
+}
+
+template <bool NormalizeInputs, class StateT, GdnHeadMap Map = GdnHeadMap::Blocked>
+__global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
+    recurrent_gdp_direct_kernel(GdpDirectAccess<StateT, Map> access) {
+    const RecurrentCoordinates coord = access.coordinates();
+    __align__(16) float state[kDvPerWarp][kQkPerLane];
+    load_state_tile(state, access.state_read_base(coord), coord);
+    run_gdp_recurrent_sequence<NormalizeInputs>(state, access, coord, access.width);
+    store_state_tile(state, access.state_write_base(coord), coord);
+}
+
+// Gated DeltaProduct record: runs the GDP sequence over a width-T window while
+// staging every staged input bit-exactly for a later replay fold. Live inputs
+// mirror the direct path (q [Dk,Hqk,T,B], k [Dk,Hqk,T*nh,B], v [Dv,Hv,T*nh,B],
+// g [Hv,T,B], beta [Hv,T*nh,B]); the records fan k/v/beta out over substeps:
+// key_record [Dk,Hqk,T*nh,B], value_record [Dv,Hv,T*nh,B], g_record [Hv,T,B],
+// beta_record [Hv,T*nh,B]. The record path always consumes normalized q/k,
+// exactly like the GDN record kernel. Width T is in [1,kGdpRecordMaxTokens].
+inline constexpr int kGdpRecordMaxTokens = 16;
+
+template <bool Masked, class StateT, GdnHeadMap Map = GdnHeadMap::Blocked>
+struct GdpRecordAccess {
+    const __nv_bfloat16* q;
+    const __nv_bfloat16* k;
+    const __nv_bfloat16* v;
+    const float* g;
+    const float* beta;
+    const StateT* states;
+    const std::int32_t* valid_columns;
+    const std::int32_t* initial_slots;
+    __nv_bfloat16* key_record;
+    __nv_bfloat16* value_record;
+    float* g_record;
+    float* beta_record;
+    __nv_bfloat16* out;
+    head_map<Map> heads;
+    std::int32_t width;
+    std::int32_t dv_dim;
+    std::int32_t num_householder;
+    float scale;
+
+    __device__ __forceinline__ RecurrentCoordinates coordinates() const {
+        return make_coordinates(static_cast<std::int32_t>(blockIdx.y), 0,
+                                static_cast<std::int32_t>(blockIdx.z), heads);
+    }
+
+    __device__ __forceinline__ std::int32_t active_columns(const RecurrentCoordinates& coord) const {
+        if constexpr (Masked) { return valid_columns[coord.batch]; }
+        return width;
+    }
+
+    __device__ __forceinline__ std::int64_t live_step(const RecurrentCoordinates& coord,
+                                                      std::int32_t token,
+                                                      std::int32_t sub) const {
+        return (static_cast<std::int64_t>(coord.batch) * width + token) * num_householder + sub;
+    }
+
+    __device__ __forceinline__ const StateT*
+    state_read_base(const RecurrentCoordinates& coord) const {
+        return states +
+               static_cast<std::int64_t>(initial_slots[coord.batch]) * heads.H_v * dv_dim *
+                   kStateDim +
+               static_cast<std::int64_t>(coord.value_head) * dv_dim * kStateDim;
+    }
+
+    __device__ __forceinline__ const __nv_bfloat16* key_ptr(const RecurrentCoordinates& coord,
+                                                            std::int32_t token,
+                                                            std::int32_t sub) const {
+        return k + (live_step(coord, token, sub) * heads.H_qk + coord.qk_head) * kStateDim;
+    }
+
+    __device__ __forceinline__ const __nv_bfloat16* value_ptr(const RecurrentCoordinates& coord,
+                                                              std::int32_t token,
+                                                              std::int32_t sub) const {
+        return v + (live_step(coord, token, sub) * heads.H_v + coord.value_head) * dv_dim;
+    }
+
+    __device__ __forceinline__ float beta_at(const RecurrentCoordinates& coord,
+                                             std::int32_t token, std::int32_t sub) const {
+        return beta[live_step(coord, token, sub) * heads.H_v + coord.value_head];
+    }
+
+    __device__ __forceinline__ float decay_at(const RecurrentCoordinates& coord,
+                                              std::int32_t token) const {
+        return g[(static_cast<std::int64_t>(coord.batch) * width + token) * heads.H_v +
+                 coord.value_head];
+    }
+
+    __device__ __forceinline__ const __nv_bfloat16* query_ptr(const RecurrentCoordinates& coord,
+                                                              std::int32_t token) const {
+        return q +
+               ((static_cast<std::int64_t>(coord.batch) * width + token) * heads.H_qk +
+                coord.qk_head) *
+                   kStateDim;
+    }
+
+    __device__ __forceinline__ __nv_bfloat16* output_ptr(const RecurrentCoordinates& coord,
+                                                         std::int32_t token) const {
+        return out +
+               ((static_cast<std::int64_t>(coord.batch) * width + token) * heads.H_v +
+                coord.value_head) *
+                   dv_dim;
+    }
+
+    __device__ __forceinline__ void store_key(const RecurrentCoordinates& coord,
+                                              std::int32_t token, std::int32_t sub,
+                                              const Bf16x4Pack& raw) const {
+        if (coord.state_tile == 0 && coord.warp == 0 &&
+            heads.first_reader(static_cast<int>(coord.value_head))) {
+            store_vec(key_record +
+                          (live_step(coord, token, sub) * heads.H_qk + coord.qk_head) * kStateDim +
+                          coord.dqk_base,
+                      raw);
+        }
+    }
+
+    __device__ __forceinline__ void store_value(const RecurrentCoordinates& coord,
+                                                std::int32_t token, std::int32_t sub,
+                                                const __nv_bfloat16 raw) const {
+        if (coord.lane < kDvPerWarp) {
+            value_record[(live_step(coord, token, sub) * heads.H_v + coord.value_head) * dv_dim +
+                         coord.dv_base + coord.lane] = raw;
+        }
+    }
+
+    __device__ __forceinline__ void store_gate(const RecurrentCoordinates& coord,
+                                               std::int32_t token, float g_value) const {
+        if (coord.state_tile == 0 && coord.warp == 0 && coord.lane == 0) {
+            g_record[(static_cast<std::int64_t>(coord.batch) * width + token) * heads.H_v +
+                     coord.value_head] = g_value;
+        }
+    }
+
+    __device__ __forceinline__ void store_beta(const RecurrentCoordinates& coord,
+                                               std::int32_t token, std::int32_t sub,
+                                               float beta_value) const {
+        if (coord.state_tile == 0 && coord.warp == 0 && coord.lane == 0) {
+            beta_record[live_step(coord, token, sub) * heads.H_v + coord.value_head] = beta_value;
+        }
+    }
+};
+
+template <bool NormalizeInputs, class StateT, GdnHeadMap Map = GdnHeadMap::Blocked>
+__global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
+    recurrent_gdp_batch_update_kernel(GdpBatchUpdateAccess<StateT, Map> access) {
+    const RecurrentCoordinates coord = access.coordinates();
+    __align__(16) float state[kDvPerWarp][kQkPerLane];
+    load_state_tile(state, access.state_read_base(coord), coord);
+    run_gdp_recurrent_sequence<NormalizeInputs>(state, access, coord, 1);
+    store_state_tile(state, access.state_write_base(coord), coord);
+}
+
+// Runs the GDP sequence over a width-T window while staging every staged input
+// bit-exactly into the record tensors. Unlike the GDN record kernel there is no
+// shared-memory staging: each substep's raw k/v/beta is stored straight from
+// the loaded registers, which keeps the kernel SM70-clean and obviously
+// equivalent to the direct path (the record test asserts bit-identical live
+// outputs). q/k are always L2-normalized, exactly like the GDN record kernel.
+template <bool Masked, class StateT, GdnHeadMap Map = GdnHeadMap::Blocked>
+__global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
+    recurrent_gdp_record_kernel(GdpRecordAccess<Masked, StateT, Map> access) {
+    const RecurrentCoordinates coord = access.coordinates();
+    const std::int32_t valid         = access.active_columns(coord);
+    __align__(16) float state[kDvPerWarp][kQkPerLane];
+    load_state_tile(state, access.state_read_base(coord), coord);
+    for (std::int32_t token = 0; token < valid; ++token) {
+        const float g = access.decay_at(coord, token);
+        access.store_gate(coord, token, g);
+        apply_gdp_decay(state, g);
+        for (std::int32_t sub = 0; sub < access.num_householder; ++sub) {
+            RawQkLane key = load_raw_qk_lane(access.key_ptr(coord, token, sub), coord.dqk_base);
+            access.store_key(coord, token, sub, key.bits);
+            normalize_qk_lane<true>(key.value, coord.lane);
+            const RawValueLane value =
+                load_value_lane(access.value_ptr(coord, token, sub), coord.lane, coord.dv_base);
+            access.store_value(coord, token, sub, value.bits);
+            const float beta = access.beta_at(coord, token, sub);
+            access.store_beta(coord, token, sub, beta);
+            apply_gdp_update(state, key.value, value.value, beta);
+        }
+        OutputEffects::publish_output<true>(state, access, coord, token);
+    }
+    zero_output_suffix(access, coord, valid, access.width);
+}
+
+// Gated DeltaProduct replay fold: rebuilds pooled states by replaying a recorded
+// window, token for token and substep for substep, with no live outputs. The
+// records use the GdpRecordAccess layout: substep s of token t of window
+// (layer L, batch row b) sits at ((L * record_capacity + b) * width + t) * nh + s
+// for k/v/beta, and g sits per token at (L * record_capacity + b) * width + t.
+// Commit counts are tokens (each replays nh substeps). Fold rows reuse
+// GdnReplayFoldKernelRows; tiles-per-layer follows the runtime Dv.
+template <class StateT, GdnHeadMap Map = GdnHeadMap::Blocked>
+struct GdpFoldAccess {
+    const __nv_bfloat16* key_record;
+    const __nv_bfloat16* value_record;
+    const float* g_record;
+    const float* beta_record;
+    StateT* states;
+    GdnReplayFoldKernelRows rows;
+    std::int64_t layer_stride;
+    std::int32_t record_capacity;
+    std::int32_t width;
+    std::int32_t dv_dim;
+    std::int32_t num_householder;
+    head_map<Map> heads;
+
+    __device__ __forceinline__ RecurrentCoordinates coordinates() const {
+        const std::int32_t tiles_per_layer = dv_dim / kBlockDv;
+        const std::int32_t layer_tile      = static_cast<std::int32_t>(blockIdx.z);
+        const int lane                     = threadIdx.x;
+        const int warp                     = threadIdx.y;
+        const std::int32_t state_tile      = layer_tile % tiles_per_layer;
+        return {lane,
+                warp,
+                static_cast<std::int32_t>(blockIdx.y),
+                layer_tile / tiles_per_layer,
+                state_tile,
+                static_cast<std::uint32_t>(blockIdx.x),
+                static_cast<std::uint32_t>(
+                    heads.qk_head(static_cast<int>(blockIdx.x))),
+                static_cast<std::uint32_t>(state_tile * kBlockDv + warp * kDvPerWarp),
+                static_cast<std::uint32_t>(lane * kQkPerLane)};
+    }
+
+    __device__ __forceinline__ std::int64_t record_outer(const RecurrentCoordinates& coord) const {
+        return static_cast<std::int64_t>(coord.layer) * record_capacity + coord.batch;
+    }
+
+    __device__ __forceinline__ std::int64_t record_step(const RecurrentCoordinates& coord,
+                                                        std::int32_t token,
+                                                        std::int32_t sub) const {
+        return (record_outer(coord) * width + token) * num_householder + sub;
+    }
+
+    __device__ __forceinline__ std::int32_t active_columns(const RecurrentCoordinates& coord) const {
+        return rows.row[coord.batch].commit_columns;
+    }
+
+    __device__ __forceinline__ const StateT*
+    state_read_base(const RecurrentCoordinates& coord) const {
+        return states + static_cast<std::int64_t>(coord.layer) * layer_stride +
+               static_cast<std::int64_t>(rows.row[coord.batch].source_state_slot) * heads.H_v *
+                   dv_dim * kStateDim +
+               static_cast<std::int64_t>(coord.value_head) * dv_dim * kStateDim;
+    }
+
+    __device__ __forceinline__ StateT* state_write_base(const RecurrentCoordinates& coord) const {
+        return states + static_cast<std::int64_t>(coord.layer) * layer_stride +
+               static_cast<std::int64_t>(rows.row[coord.batch].destination_state_slot) *
+                   heads.H_v * dv_dim * kStateDim +
+               static_cast<std::int64_t>(coord.value_head) * dv_dim * kStateDim;
+    }
+
+    __device__ __forceinline__ const __nv_bfloat16* key_ptr(const RecurrentCoordinates& coord,
+                                                            std::int32_t token,
+                                                            std::int32_t sub) const {
+        return key_record + (record_step(coord, token, sub) * heads.H_qk + coord.qk_head) * kStateDim;
+    }
+
+    __device__ __forceinline__ const __nv_bfloat16* value_ptr(const RecurrentCoordinates& coord,
+                                                              std::int32_t token,
+                                                              std::int32_t sub) const {
+        return value_record +
+               (record_step(coord, token, sub) * heads.H_v + coord.value_head) * dv_dim;
+    }
+
+    __device__ __forceinline__ float beta_at(const RecurrentCoordinates& coord,
+                                             std::int32_t token, std::int32_t sub) const {
+        return beta_record[record_step(coord, token, sub) * heads.H_v + coord.value_head];
+    }
+
+    __device__ __forceinline__ float decay_at(const RecurrentCoordinates& coord,
+                                              std::int32_t token) const {
+        return g_record[(record_outer(coord) * width + token) * heads.H_v + coord.value_head];
+    }
+};
+
+template <class StateT, GdnHeadMap Map = GdnHeadMap::Blocked>
+__global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
+    recurrent_gdp_fold_kernel(const __grid_constant__ GdpFoldAccess<StateT, Map> access) {
+    const RecurrentCoordinates coord = access.coordinates();
+    const std::int32_t valid         = access.active_columns(coord);
+    if (valid == 0) { return; }
+    __align__(16) float state[kDvPerWarp][kQkPerLane];
+    load_state_tile(state, access.state_read_base(coord), coord);
+    run_gdp_sequence<true, FoldEffects>(state, access, coord, valid);
     store_state_tile(state, access.state_write_base(coord), coord);
 }
 

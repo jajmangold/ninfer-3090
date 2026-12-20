@@ -46,6 +46,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_dsv4_expert_trace_replay_test
   ninfer_expert_extents_test
   ninfer_flash_next_perf_model_test
+  ninfer_gated_delta_product_test
   ninfer_gdn_head_map_test
   ninfer_gdn_replay_records_test
   ninfer_ggml_blocks_decode_test
