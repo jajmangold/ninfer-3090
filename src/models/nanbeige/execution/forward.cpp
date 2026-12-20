@@ -338,8 +338,13 @@ std::size_t workspace_capacity_bytes(const TextConfig& c, std::int32_t max_conte
                                               max_chunk));
         }
     }
+    // The Q6_K lm head's staged-decode activation staging at verify widths (T <= 8); zero when
+    // the staged route is off, in which case the head keeps the plain route.
+    const std::size_t staged_bytes =
+        ops::linear_workspace_capacity_bytes(QType::GGML_Q6_K, static_cast<std::int32_t>(c.vocab_size),
+                                             static_cast<std::int32_t>(H), ops::LinearPolicy::AllowA8, 1, 8);
     // +1 MiB margin for the arena's 256-byte alignment padding.
-    return temp_bytes + op_bytes + tc_bytes + q8_bytes + (1 << 20);
+    return temp_bytes + op_bytes + tc_bytes + q8_bytes + staged_bytes + (1 << 20);
 }
 
 } // namespace

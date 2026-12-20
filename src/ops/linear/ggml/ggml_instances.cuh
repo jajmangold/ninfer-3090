@@ -78,6 +78,12 @@ bool ggml_mmvq_staged_launch(const std::uint8_t* w, const __nv_bfloat16* x, unsi
         if constexpr (ggml_k_registered(F, 4096)) {
             if (k == 4096) { return run.template operator()<4096>(); }
         }
+        // Q6_K at K = 3072 (the Nanbeige lm head, 166144 x 3072): the staged route casts x once
+        // instead of per CTA, bit-exact with the plain route. Other formats at K = 3072 keep the
+        // plain route (IQ4_XS there is measured separately).
+        if constexpr (F == QType::GGML_Q6_K && ggml_k_registered(F, 3072)) {
+            if (k == 3072) { return run.template operator()<3072>(); }
+        }
     }
 #else
     (void)w, (void)x, (void)staged, (void)out, (void)n, (void)k, (void)t, (void)residual, (void)stream;
