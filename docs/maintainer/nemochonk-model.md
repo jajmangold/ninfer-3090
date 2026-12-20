@@ -1,6 +1,6 @@
 # NemoChonk (`nemochonk`) model
 
-Status: **design/doc stage — no binding or converter yet**. This page is the
+Status: **config/pattern binding landed; converter pending**. This page is the
 mathematical authority for the planned `src/models/nemochonk` binding and
 `tools/convert/nemochonk.py` converter, following the structure of
 `inkling2-model.md`. Tracking: `agents/nemocronk` #79 (P1.1); companion
@@ -154,6 +154,20 @@ cap, streaming GEMV; no cp.async/TMA/`mma`). The 63.4 GB checkpoint does
 not fit one 32 GB V100: residency strategy (offload tier or 2-GPU pipeline)
 is an explicit owner decision before P1 converter acceptance can promise
 single-card loads. MXFP4 experts stay 4-bit in the artifact as stored.
+
+## MXFP4 artifact format (frozen 2026-12-20)
+
+Native checkpoint MXFP4, bytes verbatim: E2M1 codes, one UE8M0 scale byte
+per 32 K (scale = 2^(byte-127), every byte value valid), low-nibble-first
+packing. Registration (S1): format name `mxfp4`, layout `mxfp4_planes_v1`,
+C++ `QType::MXFP4` / `QuantLayout::Mxfp4Planes`. One logical matrix tensor
+per expert matrix per layer (w1 `[E*I, latent]`, w2 `[E*H, I]`): payload =
+code plane, zero pad to 256-byte alignment, then the natural (unswizzled)
+scale plane. No divisor, no 128-row tile constraint, no scale-value
+validation. This is the planes-in-one-tensor emission shape (NVFP4
+precedent), semantically identical to contiguous per-layer banks.
+Scale addressing in C++ is x1 per group (1-byte scales); the generic
+x2 fallthrough used by FP16-scale layouts must not apply.
 
 ## Open decisions blocking acceptance
 
