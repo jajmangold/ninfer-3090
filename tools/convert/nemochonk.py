@@ -1,5 +1,5 @@
-# Written for NInfer-3090. Converter part 1 (slice S2 of #79): config + dense tensors.
-"""NemoChonk text converter, part 1: emitted config and direct (BF16/F32) tensors.
+# Written for NInfer-3090. NemoChonk text converter: config, dense tensors, MXFP4 MoE banks.
+"""NemoChonk text converter: emitted config, direct (BF16/F32) tensors, and MXFP4 expert banks.
 
 ``build_model`` turns a safetensors checkpoint into the logical ``Model`` whose text config
 is exactly the ``src/models/nemochonk/config.h`` contract (``architecture=nemochonk``,
@@ -8,10 +8,17 @@ Tensor names, dtypes, and shape formulas are censused from the real checkpoint h
 (``docs/maintainer/nemochonk-model.md``); the source-config field mapping is fixture-driven
 until the real ``config.json`` census (slice S4).
 
-Accounting is an allowlist: every source tensor must be emitted (direct), dropped as a
-``qscale_weight`` (counted in ``dropped_qscales`` when the caller supplies the list; 0 are
-emitted), or refused. Routed-expert U8 tensors (``layers.N.experts.…``) are recognized but
-refused until the MXFP4 bank emission lands in slice S3 — part 1 never drops weights silently.
+Accounting is an allowlist: every source tensor must be emitted (direct, or folded into its
+layer's stacked MXFP4 expert bank), dropped as a ``qscale_weight`` (counted in
+``dropped_qscales`` when the caller supplies the list; 0 are emitted), or refused — never
+dropped silently. Hard rule: the expert path must never dequantize or requantize; emission
+copies the checkpoint's packed codes and UE8M0 scale bytes verbatim (``read_encoded`` +
+``import_encoded``), in expert order, so the artifact planes memcmp-equal the checkpoint.
+
+Expert shapes (census): per expert ``w1.weight`` U8 ``[I, latent//2]`` with ``w1.weight_scale``
+``[I, latent//32]`` and ``w2.weight`` ``[latent, I//2]`` with ``w2.weight_scale``
+``[latent, I//32]`` (real dims: w1 [4096,384] + [4096,24], w2 [768,2048] + [768,128]). The
+logical banks stack them in expert order: w1 ``[E*I, latent]``, w2 ``[E*latent, I]``.
 
 Shape note (inferred from the census, UNVERIFIED against the reference axes): GDP ``wk``/``wv``
 and their convs carry ``gdp_householder`` copies of the q/v rows, matching the real shapes
@@ -21,12 +28,16 @@ and their convs carry ``gdp_householder`` copies of the q/v rows, matching the r
 from __future__ import annotations
 
 from math import isfinite
+import re
 import struct
 from typing import Mapping
 
-from .methods import cast_direct
+import torch
+
+from .methods import cast_direct, import_encoded
 from .model import Model, Parameter
 from .recipe import Recipe
+from .sources.logical import EncodedRows, LogicalSource
 from .sources.safetensors import SafetensorsSource, tensor_source
 
 MODEL_TYPE = "nemochonk_text"
@@ -143,11 +154,17 @@ def is_nemochonk_source(config: Mapping) -> bool:
 
 
 def _expected(config: dict):
-    """(direct, qscales, expert_names): direct rows are (source, logical, shape, dtype, inputs)."""
+    """(direct, qscales, expert_required, moe_prefixes).
+
+    Direct rows are (source, logical, shape, dtype, inputs); ``expert_required`` maps each
+    routed-expert U8 source tensor to its census shape; ``moe_prefixes`` lists
+    ``(source prefix, slot index)`` per MoE layer for the expert-count scan.
+    """
     h = config["hidden_size"]
     direct: list[tuple[str, str, tuple[int, ...], str, tuple[str, ...]]] = []
     qscales: list[tuple[str, tuple[int, ...]]] = []
-    experts: set[str] = set()
+    expert_required: dict[str, tuple[int, ...]] = {}
+    moe_prefixes: list[tuple[str, int]] = []
 
     def put(source, logical, shape, dtype="BF16", inputs=()):
         direct.append((source, logical, tuple(shape), dtype, inputs))
@@ -228,9 +245,12 @@ def _expected(config: dict):
             put_qscale(p + "shared_experts.w2.qscale_weight", (h, ffn_hidden // 32))
             put(p + "shortcut_moe_pre_norm.weight", L + "/moe/pre_norm", (h,))
             put(p + "shortcut_moe_reader.read_logit", L + "/moe/shortcut_reader", (config["streams"],))
+            moe_prefixes.append((p, index))
             for e in range(config["experts"]):
-                for suffix in ("w1.weight", "w1.weight_scale", "w2.weight", "w2.weight_scale"):
-                    experts.add(p + f"experts.{e}." + suffix)
+                expert_required[p + f"experts.{e}.w1.weight"] = (ffn_hidden, latent // 2)
+                expert_required[p + f"experts.{e}.w1.weight_scale"] = (ffn_hidden, latent // 32)
+                expert_required[p + f"experts.{e}.w2.weight"] = (latent, ffn_hidden // 2)
+                expert_required[p + f"experts.{e}.w2.weight_scale"] = (latent, ffn_hidden // 32)
         elif ffn == "dense":
             dense = config["dense_hidden"]
             put(p + "ffn_norm.weight", L + "/ffn_norm", (h,))
@@ -239,10 +259,94 @@ def _expected(config: dict):
             put(p + "ffn.ffn.w2.weight", L + "/mlp/w2", (h, dense), inputs=ffn_in)
             put_qscale(p + "ffn.ffn.w1.qscale_weight", (dense, h // 32))
             put_qscale(p + "ffn.ffn.w2.qscale_weight", (h, dense // 32))
-    return direct, qscales, experts
+    return direct, qscales, expert_required, moe_prefixes
 
 
 _DIRECT_FORMATS = {"BF16": "bf16", "F32": "fp32"}
+
+_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+
+def _mxfp4_values(words: EncodedRows, rows: int, k: int) -> torch.Tensor:
+    """Logical FP32 values of MXFP4 rows: E2M1 LUT (low nibble first) x 2^(byte-127)."""
+    codes = torch.stack((words.codes & 15, words.codes >> 4), dim=-1).reshape(rows, k)
+    values = torch.tensor(_E2M1_VALUES, dtype=torch.float32)[codes.long()]
+    multipliers = torch.pow(2.0, words.scales.float() - 127.0).repeat_interleave(32, dim=1)
+    return values * multipliers
+
+
+def _expert_bank_source(
+    store: SafetensorsSource,
+    prefix: str,
+    part: str,
+    *,
+    experts: int,
+    rows_per_expert: int,
+    k: int,
+) -> LogicalSource:
+    """Stacked MXFP4 bank source: expert rows concatenated in expert order.
+
+    ``read_encoded`` returns the checkpoint's packed code/scale words verbatim (the emission
+    path); ``read_values`` decodes the same words for logical-value reads only.
+    """
+    names = [
+        (f"{prefix}experts.{e}.{part}.weight", f"{prefix}experts.{e}.{part}.weight_scale")
+        for e in range(experts)
+    ]
+    total = experts * rows_per_expert
+    label = f"{store.path}:{prefix}experts.*.{part} (mxfp4 bank [{total},{k}])"
+
+    def encoded(begin: int, end: int) -> EncodedRows:
+        if not 0 <= begin <= end <= total:
+            raise ValueError(f"{label}: invalid encoded rows [{begin},{end})")
+        if begin == end:
+            return EncodedRows(
+                "mxfp4",
+                torch.empty((0, k // 2), dtype=torch.uint8),
+                torch.empty((0, k // 32), dtype=torch.uint8),
+            )
+        code_parts: list[torch.Tensor] = []
+        scale_parts: list[torch.Tensor] = []
+        cursor = begin
+        while cursor < end:
+            expert, local = divmod(cursor, rows_per_expert)
+            take = min(end - cursor, rows_per_expert - local)
+            weight, scale = names[expert]
+            for source_name, expected in (
+                (weight, (rows_per_expert, k // 2)),
+                (scale, (rows_per_expert, k // 32)),
+            ):
+                info = store.describe(source_name)
+                if info.shape != expected or info.dtype != "U8":
+                    raise ValueError(
+                        f"{source_name}: expected U8{expected}, got {info.dtype}{info.shape}"
+                    )
+            code_parts.append(
+                store.read_flat(weight, local * (k // 2), (local + take) * (k // 2)).reshape(
+                    take, k // 2
+                )
+            )
+            scale_parts.append(
+                store.read_flat(scale, local * (k // 32), (local + take) * (k // 32)).reshape(
+                    take, k // 32
+                )
+            )
+            cursor += take
+        codes = code_parts[0] if len(code_parts) == 1 else torch.cat(code_parts)
+        scales = scale_parts[0] if len(scale_parts) == 1 else torch.cat(scale_parts)
+        return EncodedRows("mxfp4", codes, scales)
+
+    def read(begin: int, end: int) -> torch.Tensor:
+        if begin == end:
+            return torch.empty(0, dtype=torch.float32)
+        first, last = begin // k, (end + k - 1) // k
+        words = encoded(first, last)
+        return _mxfp4_values(words, last - first, k).reshape(-1)[
+            begin - first * k : end - first * k
+        ]
+
+    return LogicalSource((total, k), label, read, encoded)
 
 
 def build_model(
@@ -251,29 +355,39 @@ def build_model(
     *,
     dropped_qscales: list[str] | None = None,
 ) -> Model:
-    """The logical text model of a NemoChonk safetensors checkpoint (part 1: config + dense).
+    """The logical text model of a NemoChonk safetensors checkpoint (config + dense + MoE banks).
 
     ``source_config`` defaults to the checkpoint's ``config.json`` beside the weights.
     ``dropped_qscales``, when supplied, receives the sorted ``qscale_weight`` names dropped
-    (counted, never emitted). Every source tensor must be emitted, counted dropped, or refused.
+    (counted, never emitted). Every source tensor must be emitted (direct or into its expert
+    bank), counted dropped, or refused.
     """
     config = text_config(store.config if source_config is None else source_config)
-    direct, qscales, expert_names = _expected(config)
+    direct, qscales, expert_required, moe_prefixes = _expected(config)
     required = {name: (shape, dtype) for name, _, shape, dtype, _ in direct}
     required.update({name: (shape, "F32") for name, shape in qscales})
+    required.update({name: (shape, "U8") for name, shape in expert_required.items()})
     present = set(store.weight_map)
-    unknown = sorted(present - set(required) - expert_names)
+    expected_experts = config["experts"]
+    for prefix, _index in moe_prefixes:
+        indices = {
+            int(match.group(1))
+            for name in present
+            if name.startswith(prefix + "experts.")
+            for match in [re.match(re.escape(prefix) + r"experts\.(\d+)\.", name)]
+            if match
+        }
+        if indices and indices != set(range(expected_experts)):
+            raise NemochonkError(
+                f"{prefix}experts: expert count {sorted(indices)} does not match "
+                f"config experts={expected_experts}"
+            )
+    unknown = sorted(present - set(required))
     if unknown:
         raise NemochonkError(
             f"unknown source tensor(s): {unknown[:5]}"
             + (f" (+{len(unknown) - 5} more)" if len(unknown) > 5 else "")
             + "; only the text allowlist (plus counted qscale_weight drops) converts here"
-        )
-    deferred = sorted(present & expert_names)
-    if deferred:
-        raise NemochonkError(
-            f"{len(deferred)} routed-expert MXFP4 tensor(s) present (first: {deferred[0]}); "
-            "expert bank emission is converter slice S3"
         )
     missing = sorted(set(required) - present)
     if missing:
@@ -300,20 +414,43 @@ def build_model(
                 direct_format=_DIRECT_FORMATS[dtype],
             )
         )
+    latent, ffn_hidden = config["moe_latent"], config["ffn_hidden"]
+    for prefix, index in moe_prefixes:
+        layer = f"text/layers/{index}"
+        for part, rows_per_expert, k in (
+            ("w1", ffn_hidden, latent),
+            ("w2", latent, ffn_hidden),
+        ):
+            shape = (expected_experts * rows_per_expert, k)
+            model.add(
+                Parameter(
+                    f"{layer}/moe/experts/{part}",
+                    shape,
+                    _expert_bank_source(
+                        store,
+                        prefix,
+                        part,
+                        experts=expected_experts,
+                        rows_per_expert=rows_per_expert,
+                        k=k,
+                    ),
+                    inputs=(f"{layer}/ffn_input",),
+                    direct_format="mxfp4",
+                )
+            )
     return model
 
 
 def nemochonk_direct(model: Model, recipe: Recipe, sources: Mapping | None = None) -> None:
-    """Store every part-1 tensor exactly as in the checkpoint (``cast_direct``).
+    """Store every tensor exactly as in the checkpoint.
 
-    Encoded parameters (the S3 MoE banks, via ``import_encoded``) are refused here, so a
-    part-1 recipe can never silently requantize or drop them.
+    Direct tensors use ``cast_direct``; the MXFP4 expert banks use ``import_encoded`` so
+    their packed codes and scale bytes land in the artifact verbatim (see the module rule).
     """
     if model.config.get("model_type") != MODEL_TYPE:
         raise NemochonkError("this recipe requires the NemoChonk text model")
     for name, parameter in model.parameters.items():
         if parameter.source.read_encoded is not None:
-            raise NemochonkError(
-                f"{name}: encoded MoE bank parameters are converter slice S3, not part 1"
-            )
-        recipe.assign(name, format=parameter.direct_format, method=cast_direct)
+            recipe.assign(name, format="mxfp4", method=import_encoded)
+        else:
+            recipe.assign(name, format=parameter.direct_format, method=cast_direct)

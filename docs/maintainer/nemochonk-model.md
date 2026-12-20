@@ -161,7 +161,7 @@ Native checkpoint MXFP4, bytes verbatim: E2M1 codes, one UE8M0 scale byte
 per 32 K (scale = 2^(byte-127), every byte value valid), low-nibble-first
 packing. Registration (S1): format name `mxfp4`, layout `mxfp4_planes_v1`,
 C++ `QType::MXFP4` / `QuantLayout::Mxfp4Planes`. One logical matrix tensor
-per expert matrix per layer (w1 `[E*I, latent]`, w2 `[E*H, I]`): payload =
+per expert matrix per layer (w1 `[E*I, latent]`, w2 `[E*latent, I]`): payload =
 code plane, zero pad to 256-byte alignment, then the natural (unswizzled)
 scale plane. No divisor, no 128-row tile constraint, no scale-value
 validation. This is the planes-in-one-tensor emission shape (NVFP4
