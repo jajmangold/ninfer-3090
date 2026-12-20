@@ -90,6 +90,16 @@ ninfer_add_test(ninfer_nemochonk_config_test
           "${PROJECT_SOURCE_DIR}/src/models/nemochonk/config.cpp"
   LIBRARIES ninfer_artifact)
 
+# NemoChonk python->C++ config round-trip (slice S5, #79): the converter-emitted
+# text-config fixture (tests/fixtures/nemochonk/) under parse_config; host only.
+# STANDALONE like the config test above; NEEDS_SOURCE_DIR for the fixture path.
+ninfer_add_test(ninfer_nemochonk_config_roundtrip_test
+  STANDALONE
+  NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_nemochonk_config_roundtrip.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/nemochonk/config.cpp"
+  LIBRARIES ninfer_artifact)
+
 # Inkling-2's constraint frame (models/inkling2/frontend/constraint.cpp) over the shared grammar; host only.
 # STANDALONE: it compiles constraint.cpp itself, which the bundled ninfer_tests also links via the model runtime.
 ninfer_add_test(ninfer_inkling2_constraint_test
