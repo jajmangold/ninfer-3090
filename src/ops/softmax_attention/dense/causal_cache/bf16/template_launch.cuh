@@ -5,6 +5,7 @@
 #include "ops/softmax_attention/dense/causal_cache/bf16/grouped_mma.cuh"
 #include "ops/softmax_attention/dense/causal_cache/bf16/tiled_mma.cuh"
 #include "ops/softmax_attention/dense/causal_cache/bf16/tiled_wmma.cuh"
+#include "ops/softmax_attention/dense/causal_cache/bf16/grouped_wmma.cuh"
 #include <cstdlib>
 #include <cstring>
 #include "ops/softmax_attention/dense/causal_cache/bf16/merge.cuh"
@@ -40,6 +41,20 @@ int bf16_kv_dynamic_shared() {
     return Bytes;
 }
 
+// sm_70 builds: the Volta tensor-core grouped (decode / verify) kernel instead of the emulated-MMA one.
+// NINFER_ATTN_GROUPED_WMMA=0 keeps the emulated kernel (for A/B runs). Read once.
+inline bool bf16_kv_grouped_wmma_enabled() {
+#if defined(NINFER_SM70)
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_ATTN_GROUPED_WMMA");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
 template <class G, class S, bool MultiBatch, bool Masked, int Quantized, bool Writable, class Input>
 void launch_bf16_kv_grouped_mma(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache,
                                 Input input, Bf16KvPartition partition, CausalPartialView partials,
@@ -55,6 +70,19 @@ void launch_bf16_kv_grouped_mma(const CausalAttentionOperands& p, Bf16KvCacheVie
         throw std::invalid_argument("BF16 grouped attention: invalid partition or metadata");
     if constexpr (Input::writes_cache) {
         if (!input.k || !input.v) throw std::invalid_argument("BF16 grouped append requires K/V");
+    }
+    if constexpr (!MultiBatch && !Input::writes_cache && bf16_kv_grouped_wmma_supported<G, S>) {
+        if (bf16_kv_grouped_wmma_enabled()) {
+            constexpr auto wkernel = bf16_kv_grouped_wmma_kernel<G, S, Masked, Quantized>;
+            const int wbytes = bf16_kv_dynamic_shared<Bf16KvGroupedWmmaLayout<G, S>::kBytes, wkernel>();
+            const dim3 wgrid(G::KVHeads * div_up(p.width * G::GroupSize, S::kQueryRows), partition.capacity, 1);
+            wkernel<<<wgrid, S::kThreads, wbytes, stream>>>(
+                p.q, p.positions, cache.keys, cache.values, cache.k_codes, cache.v_codes, cache.k_scales,
+                cache.v_scales, cache.tables, cache.valid_columns, cache.table_rows, cache.table_stride, p.width,
+                p.scale, partition, partials);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
     }
     {
         constexpr auto kernel = bf16_kv_grouped_mma_kernel<G, S, MultiBatch, Masked, Quantized, Input>;
