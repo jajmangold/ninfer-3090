@@ -23,8 +23,8 @@ void ggml_require_registered(QType format, std::int32_t n, std::int32_t k, bool 
 
 // The staged decode route's workspace for calls of up to max_tokens (<= 8) columns: x cast once
 // for the GEMV to read (ggml_launch.h). Nonzero only where that route runs: sm_70 builds (unless
-// NINFER_GGML_STAGED=0), K = 2560, 4096 or 6144 (any non-affine format) plus Q6_K at K = 3072,
-// max_tokens >= 2.
+// NINFER_GGML_STAGED=0), K = 2560, 4096 or 6144 (any non-affine format) plus Q6_K at K = 3072
+// and IQ4_XS at K = 10752, max_tokens >= 2.
 std::size_t ggml_decode_staging_bytes(QType format, std::int32_t k, std::int32_t max_tokens);
 
 // Caller workspace for every T in [min_tokens, max_tokens]: the staged decode route's staging

@@ -338,11 +338,17 @@ std::size_t workspace_capacity_bytes(const TextConfig& c, std::int32_t max_conte
                                               max_chunk));
         }
     }
-    // The Q6_K lm head's staged-decode activation staging at verify widths (T <= 8); zero when
-    // the staged route is off, in which case the head keeps the plain route.
-    const std::size_t staged_bytes =
+    // Staged-decode activation staging at verify widths (T <= 8): the Q6_K lm head's term and
+    // the IQ4_XS MLP down projection's term. Each staged call scope-allocates from the workspace
+    // and frees it on return, so one max-sized reserve covers both. Zero when the staged route
+    // is off, in which case both keep the plain route.
+    const std::size_t staged_bytes_head =
         ops::linear_workspace_capacity_bytes(QType::GGML_Q6_K, static_cast<std::int32_t>(c.vocab_size),
                                              static_cast<std::int32_t>(H), ops::LinearPolicy::AllowA8, 1, 8);
+    const std::size_t staged_bytes_down =
+        ops::linear_workspace_capacity_bytes(QType::GGML_IQ4_XS, static_cast<std::int32_t>(H),
+                                             static_cast<std::int32_t>(inter), ops::LinearPolicy::AllowA8, 1, 8);
+    const std::size_t staged_bytes = std::max(staged_bytes_head, staged_bytes_down);
     // +1 MiB margin for the arena's 256-byte alignment padding.
     return temp_bytes + op_bytes + tc_bytes + q8_bytes + staged_bytes + (1 << 20);
 }

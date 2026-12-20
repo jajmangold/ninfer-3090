@@ -53,7 +53,8 @@ void ggml_mmvq_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat
 // The staged route compiles in sm_70 builds only, for the K of the Flash-Next output (6144) and
 // input (2560) projections and Qwen4-35B-A3B's output projections (4096; its K = 2048 inputs measured no
 // faster staged), every format but the affine K-quants. K = 640 (the shared expert's down
-// projection) measured slower staged, so it keeps the plain route.
+// projection) measured slower staged, so it keeps the plain route. Format-scoped specials:
+// Q6_K at K = 3072 (the Nanbeige lm head) and IQ4_XS at K = 10752 (the Nanbeige MLP down).
 template <QType F>
 bool ggml_mmvq_staged_launch(const std::uint8_t* w, const __nv_bfloat16* x, unsigned char* staged,
                              __nv_bfloat16* out, std::int32_t n, std::int32_t k, std::int32_t t, bool residual,
@@ -83,6 +84,11 @@ bool ggml_mmvq_staged_launch(const std::uint8_t* w, const __nv_bfloat16* x, unsi
         // plain route (IQ4_XS there is measured separately).
         if constexpr (F == QType::GGML_Q6_K && ggml_k_registered(F, 3072)) {
             if (k == 3072) { return run.template operator()<3072>(); }
+        }
+        // IQ4_XS at K = 10752 (the Nanbeige MLP down projection, 3072 x 10752): the staged route
+        // casts x once instead of per CTA, bit-exact with the plain route (identical chunking).
+        if constexpr (F == QType::GGML_IQ4_XS && ggml_k_registered(F, 10752)) {
+            if (k == 10752) { return run.template operator()<10752>(); }
         }
     }
 #else
