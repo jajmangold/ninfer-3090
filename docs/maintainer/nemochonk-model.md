@@ -1,15 +1,24 @@
 # NemoChonk (`nemochonk`) model
 
 Status: **config/pattern binding, text converter, real-subset structural
-census, parameter binding, Engine dispatch recognition, and the #77
-merge landed (S1–S8a)**. S7b: `is_nemochonk(Reader)` + registry pair
-(`Architecture::NemoChonk`) route a NemoChonk artifact to an explicit
-refusal. S8 prep merged `feature/77-moe-situ-mxfp4` (moe_situ MXFP4
-consumer + bank binding + F1 scrub) into this branch; S8a binds a real
-converter-emitted toy artifact (`toy_artifact.ninfer` fixture) through
-`bind_parameters` — the D-033 falsifier passes unchanged. Still no
-Engine materialization/forward (S8 gated on residency decision and
-#68). This page is the
+census, parameter binding, Engine dispatch recognition, the #77
+merge, and the S8 placement prototype landed (S1–S8)**. S7b:
+`is_nemochonk(Reader)` + registry pair (`Architecture::NemoChonk`)
+route a NemoChonk artifact to an explicit refusal. S8 prep merged
+`feature/77-moe-situ-mxfp4` (moe_situ MXFP4 consumer + bank binding +
+F1 scrub) into this branch; S8a binds a real converter-emitted toy
+artifact (`toy_artifact.ninfer` fixture) through `bind_parameters` —
+the D-033 falsifier passes unchanged. S8 (placement prototype): every
+census spec carries a `ParamFamily` and `bind_parameters` /
+`bind_moe_layer_weights` accept a `PlacementPolicy` (family →
+residency, all-Device default, so existing binding is unchanged);
+`Binder::finish()` plan accounting over the toy artifact proves both
+the default plan (95 device objects, pinned empty) and a prototype
+policy (expert banks Pinned: exactly the 4 bank objects in the pinned
+block). Still no Engine materialization/forward: producing a
+`LoadPlan`/materializing, GPU count/topology, and any production
+residency default flip remain gated on the residency decision and
+#68. This page is the
 mathematical authority for the `src/models/nemochonk` binding and
 `tools/convert/nemochonk.py` converter, following the structure of
 `inkling2-model.md`. Tracking: `agents/nemocronk` #79 (P1.1); companion
