@@ -29,9 +29,9 @@ std::string layer_prefix(std::uint32_t index) {
 
 void connection_specs(std::vector<ParameterSpec>& specs, const std::string& prefix,
                       std::uint64_t streams) {
-    specs.push_back({prefix + "/reader", {streams}, false, std::nullopt});
-    specs.push_back({prefix + "/writer", {streams}, false, std::nullopt});
-    specs.push_back({prefix + "/discount", {streams}, false, std::nullopt});
+    specs.push_back({prefix + "/reader", {streams}, false, std::nullopt, ParamFamily::NormConnection});
+    specs.push_back({prefix + "/writer", {streams}, false, std::nullopt, ParamFamily::NormConnection});
+    specs.push_back({prefix + "/discount", {streams}, false, std::nullopt, ParamFamily::NormConnection});
 }
 
 // One complete stored object, the inkling2 loader's whole_parent pattern: a bank view
@@ -84,10 +84,10 @@ void require_config(const Config& config) {
 std::vector<ParameterSpec> expected_parameters(const Config& c) {
     const std::uint64_t h = c.hidden_size;
     std::vector<ParameterSpec> specs;
-    specs.push_back({"text/token_embedding", {c.vocab_size, h}, false, std::nullopt});
-    specs.push_back({"text/output_head", {c.vocab_size, h}, false, std::nullopt});
-    specs.push_back({"text/final_norm", {h}, false, std::nullopt});
-    specs.push_back({"text/readout_logit", {c.streams}, false, std::nullopt});
+    specs.push_back({"text/token_embedding", {c.vocab_size, h}, false, std::nullopt, ParamFamily::Global});
+    specs.push_back({"text/output_head", {c.vocab_size, h}, false, std::nullopt, ParamFamily::Global});
+    specs.push_back({"text/final_norm", {h}, false, std::nullopt, ParamFamily::Global});
+    specs.push_back({"text/readout_logit", {c.streams}, false, std::nullopt, ParamFamily::Global});
 
     for (const LayerBinding& layer : c.layers) {
         const std::string L = layer_prefix(layer.index);
@@ -96,71 +96,76 @@ std::vector<ParameterSpec> expected_parameters(const Config& c) {
             const std::uint64_t v = std::uint64_t(c.gdp_heads) * c.gdp_dv;
             const std::uint64_t house = c.gdp_householder;
             const std::string g = L + "/gdp";
-            specs.push_back({g + "/query", {q, h}, false, std::nullopt});
-            specs.push_back({g + "/key", {q * house, h}, false, std::nullopt});
-            specs.push_back({g + "/value", {v * house, h}, false, std::nullopt});
-            specs.push_back({g + "/output_gate", {v, h}, false, std::nullopt});
-            specs.push_back({g + "/output", {h, v}, false, std::nullopt});
-            specs.push_back({g + "/q_conv", {q, c.gdp_conv_kernel}, false, std::nullopt});
-            specs.push_back({g + "/k_conv", {q * house, c.gdp_conv_kernel}, false, std::nullopt});
-            specs.push_back({g + "/v_conv", {v * house, c.gdp_conv_kernel}, false, std::nullopt});
+            specs.push_back({g + "/query", {q, h}, false, std::nullopt, ParamFamily::Gdp});
+            specs.push_back({g + "/key", {q * house, h}, false, std::nullopt, ParamFamily::Gdp});
+            specs.push_back({g + "/value", {v * house, h}, false, std::nullopt, ParamFamily::Gdp});
+            specs.push_back({g + "/output_gate", {v, h}, false, std::nullopt, ParamFamily::Gdp});
+            specs.push_back({g + "/output", {h, v}, false, std::nullopt, ParamFamily::Gdp});
+            specs.push_back({g + "/q_conv", {q, c.gdp_conv_kernel}, false, std::nullopt, ParamFamily::Gdp});
+            specs.push_back({g + "/k_conv", {q * house, c.gdp_conv_kernel}, false, std::nullopt, ParamFamily::Gdp});
+            specs.push_back({g + "/v_conv", {v * house, c.gdp_conv_kernel}, false, std::nullopt, ParamFamily::Gdp});
             specs.push_back({g + "/beta", {std::uint64_t(c.gdp_heads) * house, h}, false,
-                             std::nullopt});
-            specs.push_back({g + "/decay", {c.gdp_heads, h}, false, std::nullopt});
-            specs.push_back({g + "/decay_a_log", {c.gdp_heads}, false, std::nullopt});
-            specs.push_back({g + "/decay_dt_bias", {c.gdp_heads}, false, std::nullopt});
-            specs.push_back({g + "/output_norm", {v}, false, std::nullopt});
+                             std::nullopt, ParamFamily::Gdp});
+            specs.push_back({g + "/decay", {c.gdp_heads, h}, false, std::nullopt, ParamFamily::Gdp});
+            specs.push_back({g + "/decay_a_log", {c.gdp_heads}, false, std::nullopt, ParamFamily::Gdp});
+            specs.push_back({g + "/decay_dt_bias", {c.gdp_heads}, false, std::nullopt, ParamFamily::Gdp});
+            specs.push_back({g + "/output_norm", {v}, false, std::nullopt, ParamFamily::Gdp});
         } else if (layer.attention == AttentionKind::Mqa) {
             const std::uint64_t rows_q = std::uint64_t(c.mqa_q_heads) * c.mqa_head_dim;
             const std::uint64_t rows_kv = std::uint64_t(c.mqa_kv_heads) * c.mqa_head_dim;
             const std::uint64_t idx_q = std::uint64_t(c.indexer_heads) * c.indexer_dim;
             const std::string a = L + "/attention";
-            specs.push_back({a + "/query", {rows_q, h}, false, std::nullopt});
-            specs.push_back({a + "/key", {rows_kv, h}, false, std::nullopt});
-            specs.push_back({a + "/value", {rows_kv, h}, false, std::nullopt});
-            specs.push_back({a + "/output", {h, rows_q}, false, std::nullopt});
-            specs.push_back({a + "/indexer/query", {idx_q, h}, false, std::nullopt});
-            specs.push_back({a + "/indexer/key", {c.indexer_dim, h}, false, std::nullopt});
-            specs.push_back({a + "/indexer/weights", {c.indexer_heads, h}, false, std::nullopt});
-            specs.push_back({a + "/indexer/k_norm", {c.indexer_dim}, false, std::nullopt});
-            specs.push_back({a + "/indexer/k_norm_bias", {c.indexer_dim}, false, std::nullopt});
-            specs.push_back({a + "/indexer/q_input_norm", {h}, false, std::nullopt});
-            specs.push_back({a + "/indexer/q_input_norm_bias", {h}, false, std::nullopt});
+            specs.push_back({a + "/query", {rows_q, h}, false, std::nullopt, ParamFamily::Mqa});
+            specs.push_back({a + "/key", {rows_kv, h}, false, std::nullopt, ParamFamily::Mqa});
+            specs.push_back({a + "/value", {rows_kv, h}, false, std::nullopt, ParamFamily::Mqa});
+            specs.push_back({a + "/output", {h, rows_q}, false, std::nullopt, ParamFamily::Mqa});
+            specs.push_back({a + "/indexer/query", {idx_q, h}, false, std::nullopt, ParamFamily::Mqa});
+            specs.push_back({a + "/indexer/key", {c.indexer_dim, h}, false, std::nullopt, ParamFamily::Mqa});
+            specs.push_back({a + "/indexer/weights", {c.indexer_heads, h}, false, std::nullopt, ParamFamily::Mqa});
+            specs.push_back({a + "/indexer/k_norm", {c.indexer_dim}, false, std::nullopt, ParamFamily::Mqa});
+            specs.push_back({a + "/indexer/k_norm_bias", {c.indexer_dim}, false, std::nullopt, ParamFamily::Mqa});
+            specs.push_back({a + "/indexer/q_input_norm", {h}, false, std::nullopt, ParamFamily::Mqa});
+            specs.push_back({a + "/indexer/q_input_norm_bias", {h}, false, std::nullopt, ParamFamily::Mqa});
         }
         if (layer.attention) {
-            specs.push_back({L + "/attention_norm", {h}, false, std::nullopt});
+            specs.push_back({L + "/attention_norm", {h}, false, std::nullopt, ParamFamily::NormConnection});
             connection_specs(specs, L + "/attention_connection", c.streams);
         }
         if (layer.ffn == FfnKind::Moe) {
             const std::string m = L + "/moe";
-            specs.push_back({L + "/ffn_norm", {h}, false, std::nullopt});
+            specs.push_back({L + "/ffn_norm", {h}, false, std::nullopt, ParamFamily::NormConnection});
             connection_specs(specs, L + "/ffn_connection", c.streams);
-            specs.push_back({m + "/router", {c.experts, h}, false, std::nullopt});
-            specs.push_back({m + "/router_biases", {c.experts}, false, QType::FP32});
-            specs.push_back({m + "/down_projection", {c.moe_latent, h}, false, std::nullopt});
-            specs.push_back({m + "/up_projection", {h, c.moe_latent}, false, std::nullopt});
-            specs.push_back({m + "/expert_norm", {c.moe_latent}, false, std::nullopt});
-            specs.push_back({m + "/shared/w1", {c.ffn_hidden, h}, false, std::nullopt});
-            specs.push_back({m + "/shared/w2", {h, c.ffn_hidden}, false, std::nullopt});
-            specs.push_back({m + "/pre_norm", {h}, false, std::nullopt});
-            specs.push_back({m + "/shortcut_reader", {c.streams}, false, std::nullopt});
+            specs.push_back({m + "/router", {c.experts, h}, false, std::nullopt, ParamFamily::MoeNonExpert});
+            specs.push_back({m + "/router_biases", {c.experts}, false, QType::FP32, ParamFamily::MoeNonExpert});
+            specs.push_back({m + "/down_projection", {c.moe_latent, h}, false, std::nullopt, ParamFamily::MoeNonExpert});
+            specs.push_back({m + "/up_projection", {h, c.moe_latent}, false, std::nullopt, ParamFamily::MoeNonExpert});
+            specs.push_back({m + "/expert_norm", {c.moe_latent}, false, std::nullopt, ParamFamily::MoeNonExpert});
+            specs.push_back({m + "/shared/w1", {c.ffn_hidden, h}, false, std::nullopt, ParamFamily::MoeNonExpert});
+            specs.push_back({m + "/shared/w2", {h, c.ffn_hidden}, false, std::nullopt, ParamFamily::MoeNonExpert});
+            specs.push_back({m + "/pre_norm", {h}, false, std::nullopt, ParamFamily::MoeNonExpert});
+            specs.push_back({m + "/shortcut_reader", {c.streams}, false, std::nullopt, ParamFamily::MoeNonExpert});
             specs.push_back({m + "/experts/w1",
                              {std::uint64_t(c.experts) * c.ffn_hidden, c.moe_latent}, true,
-                             QType::MXFP4});
+                             QType::MXFP4, ParamFamily::ExpertBank});
             specs.push_back({m + "/experts/w2",
                              {std::uint64_t(c.experts) * c.moe_latent, c.ffn_hidden}, true,
-                             QType::MXFP4});
+                             QType::MXFP4, ParamFamily::ExpertBank});
         } else if (layer.ffn == FfnKind::Dense) {
-            specs.push_back({L + "/ffn_norm", {h}, false, std::nullopt});
+            specs.push_back({L + "/ffn_norm", {h}, false, std::nullopt, ParamFamily::NormConnection});
             connection_specs(specs, L + "/ffn_connection", c.streams);
-            specs.push_back({L + "/mlp/w1", {c.dense_hidden, h}, false, std::nullopt});
-            specs.push_back({L + "/mlp/w2", {h, c.dense_hidden}, false, std::nullopt});
+            specs.push_back({L + "/mlp/w1", {c.dense_hidden, h}, false, std::nullopt, ParamFamily::Dense});
+            specs.push_back({L + "/mlp/w2", {h, c.dense_hidden}, false, std::nullopt, ParamFamily::Dense});
         }
     }
     return specs;
 }
 
 BoundParameters bind_parameters(artifact::Binder& binder, const Config& config) {
+    return bind_parameters(binder, config, PlacementPolicy{});
+}
+
+BoundParameters bind_parameters(artifact::Binder& binder, const Config& config,
+                                const PlacementPolicy& policy) {
     const std::vector<ParameterSpec> specs = expected_parameters(config);
     BoundParameters bound;
     bound.references.reserve(specs.size());
@@ -168,7 +173,7 @@ BoundParameters bind_parameters(artifact::Binder& binder, const Config& config) 
     by_name.reserve(specs.size());
     for (const ParameterSpec& spec : specs) {
         artifact::ParameterReference ref = binder.parameter(
-            spec.name, spec.shape, artifact::Residency::Device, spec.exact_format);
+            spec.name, spec.shape, policy.residency_for(spec.family), spec.exact_format);
         by_name.emplace(spec.name, ref);
         bound.references.push_back(std::move(ref));
     }
@@ -228,15 +233,16 @@ BoundParameters bind_parameters(artifact::Binder& binder, const Config& config) 
 bool is_nemochonk(const artifact::Reader& reader) { return is_nemochonk_config(reader.directory()); }
 
 MoeLayerWeights bind_moe_layer_weights(artifact::Binder& binder, std::uint32_t layer, const Config& config,
-                                       std::vector<artifact::ParameterReference>& references) {
+                                       std::vector<artifact::ParameterReference>& references,
+                                       const PlacementPolicy& policy) {
     require_config(config);
     const std::uint64_t experts = config.experts, latent = config.moe_latent, inter = config.ffn_hidden;
     const std::string prefix = "text/layers/" + std::to_string(layer) + "/moe/experts/";
     MoeLayerWeights weights;
     weights.w1 = references.size();
-    references.push_back(binder.parameter(prefix + "w1", {experts * inter, latent}, artifact::Residency::Device, QType::MXFP4));
+    references.push_back(binder.parameter(prefix + "w1", {experts * inter, latent}, policy.expert_bank, QType::MXFP4));
     weights.w2 = references.size();
-    references.push_back(binder.parameter(prefix + "w2", {experts * latent, inter}, artifact::Residency::Device, QType::MXFP4));
+    references.push_back(binder.parameter(prefix + "w2", {experts * latent, inter}, policy.expert_bank, QType::MXFP4));
     return weights;
 }
 

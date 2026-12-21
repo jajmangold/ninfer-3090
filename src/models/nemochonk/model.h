@@ -21,14 +21,48 @@
 
 namespace ninfer::models::nemochonk {
 
+// Parameter families for per-family placement (slice S8 prototype, #79):
+// which residency intent each group of census parameters binds under. The
+// default policy is all-Device, reproducing the pre-S8 binding exactly; a
+// caller may pass a non-default policy (e.g. expert banks Pinned, the dsv4
+// sibling shape) to experiment with placement planning. Binding still
+// allocates nothing; GPU count/topology and any production default flip
+// stay owner decisions.
+enum class ParamFamily { Global, Gdp, Mqa, NormConnection, MoeNonExpert, ExpertBank, Dense };
+
+struct PlacementPolicy {
+    artifact::Residency global          = artifact::Residency::Device;
+    artifact::Residency gdp             = artifact::Residency::Device;
+    artifact::Residency mqa             = artifact::Residency::Device;
+    artifact::Residency norm_connection = artifact::Residency::Device;
+    artifact::Residency moe_non_expert  = artifact::Residency::Device;
+    artifact::Residency expert_bank     = artifact::Residency::Device;
+    artifact::Residency dense           = artifact::Residency::Device;
+
+    [[nodiscard]] artifact::Residency residency_for(ParamFamily family) const {
+        switch (family) {
+            case ParamFamily::Global: return global;
+            case ParamFamily::Gdp: return gdp;
+            case ParamFamily::Mqa: return mqa;
+            case ParamFamily::NormConnection: return norm_connection;
+            case ParamFamily::MoeNonExpert: return moe_non_expert;
+            case ParamFamily::ExpertBank: return expert_bank;
+            case ParamFamily::Dense: return dense;
+        }
+        return artifact::Residency::Device;
+    }
+};
+
 // One logical parameter the converter emits for a Config, in converter
 // census order. expert_bank marks the stacked MXFP4 expert banks
-// (exact_format MXFP4); router_biases carry exact_format FP32.
+// (exact_format MXFP4); router_biases carry exact_format FP32. family is
+// the placement group the PlacementPolicy keys on.
 struct ParameterSpec {
     std::string name;
     artifact::Shape shape;
     bool expert_bank = false;
     std::optional<QType> exact_format;
+    ParamFamily family = ParamFamily::Global;
 };
 
 [[nodiscard]] std::vector<ParameterSpec> expected_parameters(const Config& config);
@@ -115,6 +149,12 @@ struct BoundParameters {
 // the MXFP4 banks and the FP32 router biases). Throws ArtifactError naming
 // the parameter on a missing binding or a shape/format mismatch.
 [[nodiscard]] BoundParameters bind_parameters(artifact::Binder& binder, const Config& config);
+
+// As above, with each family's residency taken from `policy` instead of the
+// uniform Device default. The two-argument form delegates with the default
+// (all-Device) policy, so existing callers bind exactly as before.
+[[nodiscard]] BoundParameters bind_parameters(artifact::Binder& binder, const Config& config,
+                                              const PlacementPolicy& policy);
 
 // True when the artifact's text component carries the NemoChonk config pair
 // (slice S7b, #79): Engine dispatch recognition only — no materialization or
