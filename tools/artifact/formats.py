@@ -37,6 +37,14 @@ class Nvfp4Format:
 
 
 @dataclass(frozen=True, slots=True)
+class Mxfp4Format:
+    """E2M1 weights with one UE8M0 scale byte per K-axis group (native MXFP4)."""
+
+    name: str
+    group_size: int
+
+
+@dataclass(frozen=True, slots=True)
 class Fp8RowFormat:
     """E4M3FN weights with one BF16 multiplier per logical row."""
 
@@ -73,6 +81,7 @@ NumericFormat: TypeAlias = (
     DirectFormat
     | QuantFormat
     | Nvfp4Format
+    | Mxfp4Format
     | Fp8RowFormat
     | GgmlBlockFormat
     | GgmlExpertRecordFormat
@@ -91,6 +100,7 @@ Q8_G32_FP16 = QuantFormat("q8_g32_fp16", 8, 32, -127, 127)
 # one binary16 multiplier per 128 columns; the native form of ternary checkpoints.
 T2_G128_FP16 = QuantFormat("t2_g128_fp16", 2, 128, -1, 1)
 NVFP4 = Nvfp4Format("nvfp4", 16)
+MXFP4 = Mxfp4Format("mxfp4", 32)
 FP8_E4M3FN_ROW_BF16 = Fp8RowFormat("fp8_e4m3fn_row_bf16")
 
 GGML_Q8_0 = GgmlBlockFormat("ggml_q8_0", 8, 32, 34)
@@ -156,6 +166,7 @@ QUANT_FORMATS = MappingProxyType(
     }
 )
 NVFP4_FORMATS = MappingProxyType({NVFP4.name: NVFP4})
+MXFP4_FORMATS = MappingProxyType({MXFP4.name: MXFP4})
 FP8_ROW_FORMATS = MappingProxyType({FP8_E4M3FN_ROW_BF16.name: FP8_E4M3FN_ROW_BF16})
 GGML_BLOCK_FORMATS = MappingProxyType(
     {
@@ -212,6 +223,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **DIRECT_FORMATS,
         **QUANT_FORMATS,
         **NVFP4_FORMATS,
+        **MXFP4_FORMATS,
         **FP8_ROW_FORMATS,
         **GGML_BLOCK_FORMATS,
         **GGML_RECORD_FORMATS,
@@ -305,6 +317,7 @@ __all__ = [
     "Q6_G64_FP16",
     "Q8_G32_FP16",
     "NVFP4",
+    "MXFP4",
     "FP8_E4M3FN_ROW_BF16",
     "GGML_Q8_0",
     "GGML_Q4_K",
@@ -343,6 +356,7 @@ __all__ = [
     "DIRECT_FORMATS",
     "QUANT_FORMATS",
     "NVFP4_FORMATS",
+    "MXFP4_FORMATS",
     "FP8_ROW_FORMATS",
     "GGML_BLOCK_FORMATS",
     "GGML_RECORD_FORMATS",
@@ -350,6 +364,7 @@ __all__ = [
     "DirectFormat",
     "QuantFormat",
     "Nvfp4Format",
+    "Mxfp4Format",
     "Fp8RowFormat",
     "GgmlBlockFormat",
     "GgmlExpertRecordFormat",

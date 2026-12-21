@@ -33,6 +33,8 @@ venv/
 # Phantom-KV grafts are tracked via LFS
 !artifacts/grafts/*.bin
 *.ninfer
+# ...except the committed toy converter fixture for the S8a bind test (#79)
+!tests/fixtures/nemochonk/toy_artifact.ninfer
 *.ninfer.conversion.json
 /models/
 out/

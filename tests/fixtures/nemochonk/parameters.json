@@ -1,0 +1,714 @@
+[
+ {
+  "name": "text/final_norm",
+  "shape": [
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/attention_connection/discount",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/attention_connection/reader",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/attention_connection/writer",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/attention_norm",
+  "shape": [
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/ffn_connection/discount",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/ffn_connection/reader",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/ffn_connection/writer",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/ffn_norm",
+  "shape": [
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/gdp/beta",
+  "shape": [
+   8,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/gdp/decay",
+  "shape": [
+   4,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/gdp/decay_a_log",
+  "shape": [
+   4
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/gdp/decay_dt_bias",
+  "shape": [
+   4
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/gdp/k_conv",
+  "shape": [
+   128,
+   4
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/gdp/key",
+  "shape": [
+   128,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/gdp/output",
+  "shape": [
+   64,
+   32
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/gdp/output_gate",
+  "shape": [
+   32,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/gdp/output_norm",
+  "shape": [
+   32
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/gdp/q_conv",
+  "shape": [
+   64,
+   4
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/gdp/query",
+  "shape": [
+   64,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/gdp/v_conv",
+  "shape": [
+   64,
+   4
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/gdp/value",
+  "shape": [
+   64,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/moe/down_projection",
+  "shape": [
+   32,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/moe/expert_norm",
+  "shape": [
+   32
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/moe/experts/w1",
+  "shape": [
+   256,
+   32
+  ],
+  "bank": true
+ },
+ {
+  "name": "text/layers/0/moe/experts/w2",
+  "shape": [
+   128,
+   64
+  ],
+  "bank": true
+ },
+ {
+  "name": "text/layers/0/moe/pre_norm",
+  "shape": [
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/moe/router",
+  "shape": [
+   4,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/moe/router_biases",
+  "shape": [
+   4
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/moe/shared/w1",
+  "shape": [
+   64,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/moe/shared/w2",
+  "shape": [
+   64,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/moe/shortcut_reader",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/0/moe/up_projection",
+  "shape": [
+   64,
+   32
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/2/ffn_connection/discount",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/2/ffn_connection/reader",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/2/ffn_connection/writer",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/2/ffn_norm",
+  "shape": [
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/2/mlp/w1",
+  "shape": [
+   96,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/2/mlp/w2",
+  "shape": [
+   64,
+   96
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/attention_connection/discount",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/attention_connection/reader",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/attention_connection/writer",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/attention_norm",
+  "shape": [
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/gdp/beta",
+  "shape": [
+   8,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/gdp/decay",
+  "shape": [
+   4,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/gdp/decay_a_log",
+  "shape": [
+   4
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/gdp/decay_dt_bias",
+  "shape": [
+   4
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/gdp/k_conv",
+  "shape": [
+   128,
+   4
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/gdp/key",
+  "shape": [
+   128,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/gdp/output",
+  "shape": [
+   64,
+   32
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/gdp/output_gate",
+  "shape": [
+   32,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/gdp/output_norm",
+  "shape": [
+   32
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/gdp/q_conv",
+  "shape": [
+   64,
+   4
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/gdp/query",
+  "shape": [
+   64,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/gdp/v_conv",
+  "shape": [
+   64,
+   4
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/3/gdp/value",
+  "shape": [
+   64,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention/indexer/k_norm",
+  "shape": [
+   8
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention/indexer/k_norm_bias",
+  "shape": [
+   8
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention/indexer/key",
+  "shape": [
+   8,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention/indexer/q_input_norm",
+  "shape": [
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention/indexer/q_input_norm_bias",
+  "shape": [
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention/indexer/query",
+  "shape": [
+   16,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention/indexer/weights",
+  "shape": [
+   2,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention/key",
+  "shape": [
+   16,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention/output",
+  "shape": [
+   64,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention/query",
+  "shape": [
+   64,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention/value",
+  "shape": [
+   16,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention_connection/discount",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention_connection/reader",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention_connection/writer",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/attention_norm",
+  "shape": [
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/ffn_connection/discount",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/ffn_connection/reader",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/ffn_connection/writer",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/ffn_norm",
+  "shape": [
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/moe/down_projection",
+  "shape": [
+   32,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/moe/expert_norm",
+  "shape": [
+   32
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/moe/experts/w1",
+  "shape": [
+   256,
+   32
+  ],
+  "bank": true
+ },
+ {
+  "name": "text/layers/4/moe/experts/w2",
+  "shape": [
+   128,
+   64
+  ],
+  "bank": true
+ },
+ {
+  "name": "text/layers/4/moe/pre_norm",
+  "shape": [
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/moe/router",
+  "shape": [
+   4,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/moe/router_biases",
+  "shape": [
+   4
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/moe/shared/w1",
+  "shape": [
+   64,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/moe/shared/w2",
+  "shape": [
+   64,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/moe/shortcut_reader",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/4/moe/up_projection",
+  "shape": [
+   64,
+   32
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/6/ffn_connection/discount",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/6/ffn_connection/reader",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/6/ffn_connection/writer",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/6/ffn_norm",
+  "shape": [
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/6/mlp/w1",
+  "shape": [
+   96,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/layers/6/mlp/w2",
+  "shape": [
+   64,
+   96
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/output_head",
+  "shape": [
+   128,
+   64
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/readout_logit",
+  "shape": [
+   3
+  ],
+  "bank": false
+ },
+ {
+  "name": "text/token_embedding",
+  "shape": [
+   128,
+   64
+  ],
+  "bank": false
+ }
+]

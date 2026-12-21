@@ -62,12 +62,19 @@ void moe_route_sigmoid_topk_blas(const Tensor& x, const RouteInputNorm* norm, co
 /// A layer's routed experts, resident in device memory. Either a ggml_expert_record_v1 bank
 /// (`records`, `format` GGML_REC_NVFP4_NVFP4: gate [I, H], up [I, H] and down [H, I] per record,
 /// storage-layouts.md section 7) with optional per-expert FP32 multipliers of the gate/up and down
-/// products, or two BF16 banks: gate_up [H, 2I, E] (rows 0..I-1 gate, I..2I-1 up) and down [I, H, E].
+/// products, two BF16 banks: gate_up [H, 2I, E] (rows 0..I-1 gate, I..2I-1 up) and down [I, H, E], or the
+/// four MXFP4 planes below (`format` MXFP4).
 ///
 /// BF16 banks may instead be held as their exact MXFP8 re-encoding (mxfp8_encode_bf16_rows): `format` stays BF16
 /// (the values are BF16 values), gate_up and down are null, and the four `mx_` arrays hold, in the BF16 banks' row
 /// order, each row's E4M3 codes and its E8M0 scales (one per 32 values). Every value decodes to the BF16 value it
 /// came from, and every route computes the same bits as from the BF16 banks.
+///
+/// An MXFP4 bank (`format` MXFP4, NemoChonk's experts) is held as four planes: `mxfp4_w1` [E, I, H/2] packed E2M1
+/// codes (low nibble first) with `mxfp4_w1_scales` [E, I, H/32] UE8M0 bytes, and `mxfp4_w2` [E, H, I/2] with
+/// `mxfp4_w2_scales` [E, H, I/32], expert-major contiguous. Here `hidden` is the moe_latent width (768) the experts
+/// read, not the model hidden. moe_situ_experts runs the relu2 variant on it (contract below); the SITU math, the
+/// per-expert multipliers, and the tensor-core route do not apply.
 struct SituExpertBank {
     QType format                = QType::BF16;
     const std::uint8_t* records = nullptr;
@@ -80,13 +87,18 @@ struct SituExpertBank {
     const std::uint8_t* mx_gate_up_scales = nullptr; // E8M0 [H / 32, 2I, E]
     const std::uint8_t* mx_down           = nullptr; // MXFP8 codes [I, H, E]
     const std::uint8_t* mx_down_scales    = nullptr; // E8M0 [I / 32, H, E]
+    const std::uint8_t* mxfp4_w1          = nullptr; // MXFP4 codes [E, I, H / 2], E2M1 low nibble first
+    const std::uint8_t* mxfp4_w1_scales   = nullptr; // UE8M0 [E, I, H / 32]
+    const std::uint8_t* mxfp4_w2          = nullptr; // MXFP4 codes [E, H, I / 2]
+    const std::uint8_t* mxfp4_w2_scales   = nullptr; // UE8M0 [E, H, I / 32]
     // BF16 banks (either form): each row's FP16 scale exponent (situ_bank_row_exponents), per expert its 2I gate/up
     // rows then its H down rows. moe_situ_experts_tc's tensor-core kernels need it; null keeps them off.
     const std::int16_t* row_exponents = nullptr;
     std::int32_t experts = 0, hidden = 0, intermediate = 0;
     bool tiled = false; // NVFP4: the records are in the tiled order of nvfp4_tile_records
 
-    [[nodiscard]] bool mxfp8() const noexcept { return mx_gate_up != nullptr; }
+    [[nodiscard]] bool mxfp8()  const noexcept { return mx_gate_up != nullptr; }
+    [[nodiscard]] bool mxfp4()  const noexcept { return mxfp4_w1 != nullptr; }
 };
 
 /**
@@ -158,6 +170,22 @@ void nvfp4_tile_records(SituExpertBank& bank, std::uint8_t* records, void* scrat
  *   once for its entries) for calls of 64 or more entries over 2 or more columns. NVFP4 calls of up to 16 entries
  *   run gate_up and down in one launch (plus a clear of its sync counters). Every column's bits are those of its
  *   own T = 1 call on every route.
+ *
+ * MXFP4 variant (SituExpertBank::mxfp4, format MXFP4): the relu2 experts of NemoChonk on this op.
+ *   Math / indexing: one up projection per expert, no gate half and no SITU caps (gate_cap/up_cap are ignored,
+ *   but must still be positive):
+ *     a_i    = (max(0, min((W1_e z[:, t])_i, 16)))^2
+ *     y_i    = W2_e a
+ *     out[:, t] = sum_s weights[s, t] * y_s   (slot order, as above; weights null gives the y_s, [H, k * T])
+ *   W1_e [I, H] and W2_e [H, I] are the exact MXFP4 decode of the bank's planes: consecutive E2M1 pairs, low
+ *   nibble first, one UE8M0 byte per 32 values scaled by 2^(byte - 127), decoded in FP32 registers (never
+ *   through FP16, whose exact window is only bytes 104..140). Bank planes are read-only.
+ *   Supported domain: all four planes non-null and 16-byte aligned; gate_up_scale and down_scale null;
+ *   H and I multiples of 32 and at most 8192. experts is uncapped on this route (entries ride blockIdx.x);
+ *   the 256 cap of the router and of the expert-major route is untouched, so MXFP4 v1 is per-entry only
+ *   (two launches plus the combine; no expert-major or fused route, which would need E <= 256).
+ *   Numeric: FP32 activations and accumulation, slot-order combine; oracle FP64 over the decoded weights
+ *   (tests/ops/nemochonk_moe_ref.h decode_mxfp4, relu2_moe). Every column's bits are its own T = 1 call's.
  */
 [[nodiscard]] std::size_t moe_situ_experts_workspace_bytes(const SituExpertBank& bank, std::int64_t entries);
 void moe_situ_experts(const SituExpertBank& bank, const Tensor& z, const Tensor& ids, const Tensor* weights, float gate_cap,

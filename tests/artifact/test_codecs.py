@@ -7,8 +7,10 @@ import torch
 
 from tools.artifact.layouts import (
     block_scale_geometry,
+    mxfp4_geometry,
 )
 from tools.artifact.codecs.direct import decode_direct, encode_direct
+from tools.artifact.codecs.mxfp4 import decode_mxfp4_words, encode_mxfp4
 from tools.artifact.codecs.nvfp4 import decode_nvfp4_words, encode_nvfp4
 from tools.artifact.codecs.row_split import (
     decode_row_split_codes,
@@ -201,6 +203,66 @@ def test_nvfp4_known_vector_geometry_swizzle_tail_and_round_trip():
     assert torch.equal(decoded_packed, packed)
     assert torch.equal(decoded_scales, scales)
     assert bytes(decoded_divisor.reshape(1).view(torch.uint8).numpy()) == divisor
+
+
+def test_mxfp4_known_vector_planes_round_trip_non128_rows():
+    # NemoChonk MXFP4: E2M1 codes + UE8M0 scales per 32 K, natural order,
+    # no NVFP4 swizzle/divisor/128-row constraint. Non-multiple-of-128 row
+    # count on purpose: real bank shapes are multiples of 128 and would
+    # pass even with a leaked NVFP4 constraint.
+    shape = (37, 64)
+    geometry = mxfp4_geometry("mxfp4", shape)
+    assert (
+        geometry.code_plane_bytes,
+        geometry.scale_plane_offset,
+        geometry.scale_plane_bytes,
+        geometry.payload_bytes,
+    ) == (1184, 1280, 74, 1354)
+
+    packed = (
+        torch.arange(geometry.code_plane_bytes, dtype=torch.int64)
+        .remainder(256)
+        .to(torch.uint8)
+        .reshape(37, 32)
+    )
+    packed[0, 0] = 0x10
+    scales = (
+        torch.arange(37 * 2, dtype=torch.int64)
+        .remainder(256)
+        .to(torch.uint8)
+        .reshape(37, 2)
+    )
+    scales[0, 0] = 0xC8  # >0x7F: UE8M0 accepts every byte verbatim
+    scales[36, 1] = 0xFF
+    payload = encode_mxfp4(packed, scales, shape)
+
+    assert len(payload) == 1354
+    assert payload[0] == 0x10  # low nibble is K=0; high nibble is K=1.
+    assert payload[1184:1280] == bytes(96)  # zero pad to 256 alignment
+    for row, lane in ((0, 0), (0, 1), (31, 0), (36, 1)):
+        offset = geometry.scale_plane_offset + row * 2 + lane  # natural order
+        assert payload[offset] == int(scales[row, lane])
+
+    decoded_packed, decoded_scales = decode_mxfp4_words(payload, shape)
+    assert torch.equal(decoded_packed, packed)
+    assert torch.equal(decoded_scales, scales)
+
+
+def test_mxfp4_rejects_bad_geometry_and_types():
+    with pytest.raises(ValueError):
+        mxfp4_geometry("mxfp4", (4, 48))  # K must be divisible by 32
+    with pytest.raises(TypeError):
+        encode_mxfp4(
+            torch.zeros(4, 32, dtype=torch.float32),
+            torch.zeros(4, 2, dtype=torch.uint8),
+            (4, 64),
+        )
+    with pytest.raises(TypeError):
+        encode_mxfp4(
+            torch.zeros(4, 32, dtype=torch.uint8),
+            torch.zeros(4, 3, dtype=torch.uint8),
+            (4, 64),
+        )
 
 
 def test_t2_dequantizes_ternary_codes_with_group_scales():

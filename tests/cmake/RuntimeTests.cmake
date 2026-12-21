@@ -82,6 +82,54 @@ ninfer_add_test(ninfer_effective_thinking_budget_test
 ninfer_add_test(ninfer_grammar_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_grammar.cpp"
   LIBRARIES ninfer_grammar)
+# NemoChonk's config and hybrid layer pattern grouping; host only.
+# STANDALONE: it compiles config.cpp itself, which the bundled ninfer_tests also links via the model loading.
+ninfer_add_test(ninfer_nemochonk_config_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_nemochonk_config.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/nemochonk/config.cpp"
+  LIBRARIES ninfer_artifact)
+
+# NemoChonk python->C++ config round-trip (slice S5, #79): the converter-emitted
+# text-config fixture (tests/fixtures/nemochonk/) under parse_config; host only.
+# STANDALONE like the config test above; NEEDS_SOURCE_DIR for the fixture path.
+ninfer_add_test(ninfer_nemochonk_config_roundtrip_test
+  STANDALONE
+  NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_nemochonk_config_roundtrip.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/nemochonk/config.cpp"
+  LIBRARIES ninfer_artifact)
+
+# NemoChonk parameter binding (slice S7a, #79): census vs converter fixture + Binder
+# bind/refusals over a fake artifact; host only. STANDALONE like the round-trip test.
+ninfer_add_test(ninfer_nemochonk_load_test
+  STANDALONE
+  NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_nemochonk_load.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/nemochonk/config.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/nemochonk/load.cpp"
+  LIBRARIES ninfer_artifact)
+
+# NemoChonk Engine dispatch recognition (slice S7b, #79): is_nemochonk(Reader)
+# + registry pair resolution over a fake artifact; host only. STANDALONE.
+ninfer_add_test(ninfer_nemochonk_dispatch_test
+  STANDALONE
+  NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_nemochonk_dispatch.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/nemochonk/config.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/nemochonk/load.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/registry.cpp"
+  LIBRARIES ninfer_artifact)
+# NemoChonk MXFP4 expert-bank binding (slice S4, #77): one converter-fixture layer's
+# mxfp4_planes_v1 banks through Reader+Binder into moe_situ_experts vs the FP64 oracle fed
+# from artifact bytes. GPU (default label, so on neither the cpu nor host-only list);
+# takes the fixture .ninfer entry as argv[1] and skips (77) without it, like materialization.
+ninfer_add_test(ninfer_nemochonk_mxfp4_bind_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_nemochonk_mxfp4_bind.cpp"
+  LIBRARIES ninfer_model_loading)
+set_tests_properties(ninfer_nemochonk_mxfp4_bind_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # Inkling-2's constraint frame (models/inkling2/frontend/constraint.cpp) over the shared grammar; host only.
 # STANDALONE: it compiles constraint.cpp itself, which the bundled ninfer_tests also links via the model runtime.
 ninfer_add_test(ninfer_inkling2_constraint_test

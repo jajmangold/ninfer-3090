@@ -54,6 +54,10 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_kernel_bandwidth_test
   ninfer_kv_capacity_test
   ninfer_media_decode_test
+  ninfer_nemochonk_config_test
+  ninfer_nemochonk_config_roundtrip_test
+  ninfer_nemochonk_load_test
+  ninfer_nemochonk_dispatch_test
   ninfer_perf_model_test
   ninfer_moe_cpu_selection_test
   ninfer_moe_dispatch_plan_test

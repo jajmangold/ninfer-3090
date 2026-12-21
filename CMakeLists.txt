@@ -23,6 +23,21 @@ option(NINFER_HOST_ONLY "Configure without a CUDA compiler and build only the ho
 project(ninfer LANGUAGES C CXX)
 if(NOT NINFER_HOST_ONLY)
   enable_language(CUDA)
+  # F1 (chonk D-032): CMake seeds CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES from the CUDA host
+  # compiler. When that is the toolchain gcc12 wrapper (whose argv injects its own -L dirs),
+  # those dirs land on every CXX link line. The system gcc15 libstdc++ must be the only
+  # permitted C++ runtime, so drop toolchain-gcc12 entries from the implicit list.
+  if(CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES)
+    set(_ninfer_f1_dirs "")
+    foreach(_ninfer_f1_dir IN LISTS CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES)
+      if(NOT _ninfer_f1_dir MATCHES "toolchain/gcc12")
+        list(APPEND _ninfer_f1_dirs "${_ninfer_f1_dir}")
+      endif()
+    endforeach()
+    set(CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES "${_ninfer_f1_dirs}")
+    unset(_ninfer_f1_dir)
+    unset(_ninfer_f1_dirs)
+  endif()
 endif()
 
 # Before any target exists, so every target picks up the compiler launcher.

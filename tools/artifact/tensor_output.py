@@ -10,12 +10,14 @@ import torch
 
 from .codecs.direct import encode_direct
 from .codecs.fp8_row import encode_fp8_row_scaled
+from .codecs.mxfp4 import encode_mxfp4
 from .codecs.nvfp4 import encode_nvfp4
 from .codecs.row_split import encode_row_split, split_row_planes
 from .formats import (
     DirectFormat,
     Fp8RowFormat,
     GgmlBlockFormat,
+    Mxfp4Format,
     Nvfp4Format,
     QuantFormat,
     get_format,
@@ -23,6 +25,7 @@ from .formats import (
 from .layouts import (
     block_scale_geometry,
     ggml_blocks_geometry,
+    mxfp4_geometry,
     row_scale_geometry,
     row_split_geometry,
 )
@@ -68,6 +71,9 @@ class TensorOutput:
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
         elif isinstance(self.format, Nvfp4Format):
             g = block_scale_geometry(self.format, obj.shape)
+            gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
+        elif isinstance(self.format, Mxfp4Format):
+            g = mxfp4_geometry(self.format, obj.shape)
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
         else:
             gaps = ()
@@ -125,6 +131,17 @@ class TensorOutput:
                 self._divisor = bytes(weight_divisor)
             elif self._divisor != weight_divisor:
                 raise ValueError(f"{obj.id}: weight divisor changed between row blocks")
+        elif isinstance(self.format, Mxfp4Format):
+            if weight_divisor is not None:
+                raise ValueError(f"{obj.id}: MXFP4 output carries no weight divisor")
+            g = mxfp4_geometry(self.format, obj.shape)
+            local = mxfp4_geometry(self.format, (rows, k))
+            block = memoryview(encode_mxfp4(codes, scales, (rows, k)))
+            self.write_bytes(row_begin * (k // 2), block[: local.code_plane_bytes])
+            self.write_bytes(
+                g.scale_plane_offset + row_begin * (k // 32),
+                block[local.scale_plane_offset :],
+            )
         elif isinstance(self.format, GgmlBlockFormat):
             # Codes are each row's complete blocks; the scales live inside the blocks.
             if scales.numel() or weight_divisor is not None:

@@ -8,7 +8,7 @@ separately.
 
 ## 1. Registered formats
 
-NInfer has exactly thirty-six persistent numeric tensor formats in six categories.
+NInfer has exactly thirty-seven persistent numeric tensor formats in six categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -33,6 +33,7 @@ The block-scaled floating-point weight format is:
 | Canonical name | Code | K group | Block scale | Global field |
 |---|---|---:|---|---|
 | `nvfp4` | E2M1, 4 bits/weight | 16 | one E4M3FN word/group | one positive FP32 weight divisor |
+| `mxfp4` | E2M1, 4 bits/weight | 32 | one UE8M0 byte/group | none |
 
 The row-scaled floating-point weight format is:
 
@@ -449,6 +450,15 @@ A record's bytes follow from its pair (at `[E, 2560, 640]`, 256-byte aligned par
 against Q2_0's 180. The fourth format, `ggml_rec_q2_0_q2_0`, is the MTP drafter's. Their only
 layout is `ggml_expert_record_v1` ([storage layouts](storage-layouts.md) Section 7), which fixes
 where each part lies in a record.
+
+### 3.7 `mxfp4`
+
+Native MXFP4 as stored in the NemoChonk checkpoint: E2M1 codes (Section 3.3 word
+domain), packed low-nibble-first, with one UE8M0 scale byte per 32 K values. The
+reconstructed value is `code * 2^(byte-127)`; every byte value 0..255 is a legal
+scale word and is stored verbatim — there is no scale-value validation, no
+swizzle, and no per-tensor divisor. Its only layout is `mxfp4_planes_v1`
+([storage layouts](storage-layouts.md) Section 12).
 
 ## 4. Grouped signed-integer tensor model
 

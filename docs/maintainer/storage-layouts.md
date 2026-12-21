@@ -15,6 +15,7 @@ The storage registry contains exactly these identities:
 | `row_split_k128_v1` | tensor layout | `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16`, `t2_g128_fp16` | rank 2 `[N,K]` | 256 bytes |
 | `block_scale_k16_m128x4_v1` | tensor layout | `nvfp4` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
+| `mxfp4_planes_v1` | tensor layout | `mxfp4` | rank 2 `[N,K]`, `K % 32 == 0` | 256 bytes |
 | `ggml_blocks_v1` | tensor layout | the thirteen `ggml_*` block formats | rank `1..16`, `K % values_per_block == 0` | 256 bytes |
 | `ggml_expert_record_v1` | tensor layout | the twenty-one `ggml_rec_*` expert record formats (Section 7) | rank 3 `[E,H,I]`, `H` and `I` whole blocks of their parts | 256 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
@@ -510,3 +511,23 @@ file_bytes    = 4096 * (1 + blocks)
 
 For the 90-byte IQ4_NL rows of the 160-wide table, 45 rows fill 4050 bytes of each block and 46 are
 zero: 7,111,146 blocks, 29,127,258,112 bytes with the header (1.1% more than the unpaged rows).
+
+## 12. `mxfp4_planes_v1`
+
+This layout stores rank-two native `mxfp4` matrices `[N,K]` with `K % 32 == 0`
+(no constraint on `N`). Let:
+
+```text
+code_plane_bytes   = N * K / 2
+scale_plane_offset = align_up(code_plane_bytes, 256)
+scale_plane_bytes  = N * K / 32
+payload_bytes      = scale_plane_offset + scale_plane_bytes
+```
+
+The payload is a row-major E2M1 packed-code plane (low nibble is the smaller K
+coordinate), zero padding to `scale_plane_offset`, then the natural
+(unswizzled) UE8M0 scale plane in row-major `[N,K/32]` order: the scale byte
+for row `n`, group `g=floor(k/32)` is at `scale_plane_offset + n*(K/32) + g`.
+There is no weight divisor and no 128-row tiling. Layout decoding recovers the
+original packed E2M1 words and scale bytes exactly; it never decodes and
+re-encodes.

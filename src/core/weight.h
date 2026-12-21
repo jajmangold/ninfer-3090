@@ -69,6 +69,9 @@ enum class QType : std::uint16_t {
     // another layout and a per-tensor divisor. Inkling-2-Mini's experts (docs/maintainer/inkling2-model.md).
     GGML_NVFP4           = 44,
     GGML_REC_NVFP4_NVFP4 = 45,
+    // Native MXFP4 (E2M1 codes, one UE8M0 scale byte per 32 K), planes layout below.
+    // NemoChonk experts (docs/maintainer/nemochonk-model.md MXFP4 freeze).
+    MXFP4                = 46,
 };
 
 // One GGML block: `values` consecutive K values encoded in `bytes` bytes, scales included.
@@ -195,6 +198,9 @@ enum class QuantLayout : std::uint16_t {
     // A routed-expert bank [experts, hidden, intermediate] of one GGML expert record per expert:
     // gate, up and down rows, each part on a 256-byte boundary (storage-layouts.md Section 7).
     GgmlExpertRecord = 6,
+    // Native MXFP4 planes: code plane, 256-byte zero pad, natural UE8M0 scale plane.
+    // No swizzle, no divisor, no 128-row tile constraint (storage-layouts.md MXFP4 section).
+    Mxfp4Planes = 7,
 };
 
 // Rows per stored panel. Four 32-byte records is exactly one 128-byte line, which is all the

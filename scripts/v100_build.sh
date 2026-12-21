@@ -49,6 +49,10 @@ done
 cmake -S "$SRC" -B "$BUILD" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=70 \
+  -DCMAKE_C_COMPILER=/usr/bin/cc \
+  -DCMAKE_CXX_COMPILER=/usr/bin/c++ \
+  -DCMAKE_CUDA_COMPILER=/srv/nvme-data/mm-remake/agents/inkling2split/toolchain/cuda/bin/nvcc \
+  -DCMAKE_CUDA_HOST_COMPILER=/srv/nvme-data/mm-remake/agents/inkling2split/toolchain/gcc12/bin/g++ \
   -U CMAKE_C_COMPILER_LAUNCHER -U CMAKE_CXX_COMPILER_LAUNCHER -U CMAKE_CUDA_COMPILER_LAUNCHER \
   -DNINFER_BUILD_APPS=ON -DBUILD_TESTING="$testing" \
   ${bench_flag[@]+"${bench_flag[@]}"}
