@@ -19,6 +19,14 @@
 //     exact-FP32 router_biases, and demand the same layer-0 bank objects
 //     as bind_moe_layer_weights (#77 S4). No census fix is applied here:
 //     a refusal reopens S7a per D-033 rather than weakening this case.
+//  5. Slice S8 prototype (#79): per-family PlacementPolicy threaded through
+//     bind_parameters/bind_moe_layer_weights into Binder::finish() plan
+//     accounting over the real toy artifact. Default policy must reproduce
+//     the pre-S8 all-Device plan exactly (no silent default flip); the
+//     prototype policy (expert banks Pinned, sibling dsv4 shape) must move
+//     exactly the 4 bank objects to the pinned block; a conflicting bank
+//     residency demanded on the same Binder must refuse at finish().
+//     Structural only: no materialization, no Engine wiring (owner-gated).
 
 #include "artifact/binder.h"
 #include "artifact/schema.h"
@@ -376,6 +384,117 @@ int main() {
             }
         } catch (const std::exception& e) {
             check(false, (std::string("real converter artifact bind threw: ") + e.what()).c_str());
+        }
+    }
+    // 5. S8 placement prototype: PlacementPolicy -> MaterializationPlan.
+    {
+        using ninfer::artifact::MaterializationPlan;
+        using ninfer::artifact::Residency;
+        using ninfer::models::nemochonk::PlacementPolicy;
+        const auto real_entry = fixture_dir / "toy_artifact.ninfer";
+        std::set<std::string> bank_names;
+        for (const auto& c : census) {
+            if (c.bank) { bank_names.insert(c.name); }
+        }
+        check(bank_names.size() == 4, "S8: census carries exactly 4 MXFP4 banks");
+        const auto plan_accounting_ok = [](const MaterializationPlan& plan, std::size_t devices,
+                                           std::size_t pinned) {
+            if (plan.device_objects.size() != devices || plan.pinned_objects.size() != pinned) {
+                return false;
+            }
+            std::uint64_t prev_end = 0;
+            for (std::size_t i = 0; i < plan.device_objects.size(); ++i) {
+                const auto& p = plan.device_objects[i];
+                if (p.rank != 0 || p.offset % 256 != 0 || p.offset < prev_end) { return false; }
+                prev_end = p.offset + p.bytes;
+            }
+            if (devices != 0 && prev_end != plan.device_capacity(0)) { return false; }
+            prev_end = 0;
+            for (std::size_t i = 0; i < plan.pinned_objects.size(); ++i) {
+                const auto& p = plan.pinned_objects[i];
+                if (p.offset % 256 != 0 || p.offset < prev_end) { return false; }
+                prev_end = p.offset + p.bytes;
+            }
+            return pinned == 0 ? plan.pinned_capacity_bytes == 0
+                               : prev_end == plan.pinned_capacity_bytes;
+        };
+        try {
+            ninfer::artifact::Reader reader(real_entry);
+            const Config real_config =
+                parse_config(reader.directory().component("text").config);
+            // Default policy: byte-identical intent to the pre-S8 binding.
+            {
+                ninfer::artifact::Binder binder(reader);
+                const BoundParameters bound =
+                    bind_parameters(binder, real_config, PlacementPolicy{});
+                bool all_device = true;
+                for (const auto& r : bound.references) {
+                    all_device &= (r.residency == Residency::Device);
+                }
+                check(all_device, "S8 default policy: every reference Device-resident");
+                const MaterializationPlan plan = std::move(binder).finish();
+                check(plan.device_rank_count() == 1, "S8 default policy: single-rank plan");
+                check(plan.evictable_tail_bytes == 0 &&
+                          plan.evictable_tail_offset == 0,
+                      "S8 default policy: no evictable tail");
+                check(plan_accounting_ok(plan, 95, 0),
+                      "S8 default policy: 95 device objects, pinned block empty");
+            }
+            // Prototype policy: expert banks Pinned (dsv4 sibling shape).
+            {
+                PlacementPolicy policy;
+                policy.expert_bank = Residency::Pinned;
+                ninfer::artifact::Binder binder(reader);
+                const BoundParameters bound = bind_parameters(binder, real_config, policy);
+                int bank_pinned = 0, other_device = 0;
+                std::vector<std::size_t> pinned_handles;
+                for (const auto& r : bound.references) {
+                    const bool is_bank = bank_names.contains(r.name) != 0;
+                    if (is_bank) {
+                        bank_pinned += (r.residency == Residency::Pinned) ? 1 : 0;
+                        if (r.binding.parts.size() == 1) {
+                            pinned_handles.push_back(r.binding.parts.front().object.index);
+                        }
+                    } else {
+                        other_device += (r.residency == Residency::Device) ? 1 : 0;
+                    }
+                }
+                check(bank_pinned == 4 && other_device == 91,
+                      "S8 prototype policy: 4 bank refs Pinned, 91 others Device");
+                const MaterializationPlan plan = std::move(binder).finish();
+                check(plan_accounting_ok(plan, 91, 4),
+                      "S8 prototype policy: 91 device + 4 pinned objects, capacities exact");
+                bool pinned_set_ok = plan.pinned_objects.size() == pinned_handles.size();
+                const auto has_index = [](const std::vector<std::size_t>& v, std::size_t idx) {
+                    return std::find(v.begin(), v.end(), idx) != v.end();
+                };
+                std::vector<std::size_t> device_handles;
+                for (const auto& p : plan.device_objects) { device_handles.push_back(p.object.index); }
+                for (const auto& p : plan.pinned_objects) {
+                    pinned_set_ok &= has_index(pinned_handles, p.object.index);
+                    pinned_set_ok &= !has_index(device_handles, p.object.index);
+                }
+                check(pinned_set_ok,
+                      "S8 prototype policy: pinned set == bank objects, disjoint from device");
+            }
+            // Conflict control: one Binder, two bank residencies -> finish() refuses.
+            {
+                PlacementPolicy policy;
+                policy.expert_bank = Residency::Pinned;
+                ninfer::artifact::Binder binder(reader);
+                (void)bind_parameters(binder, real_config, policy);
+                std::vector<ninfer::artifact::ParameterReference> moe_refs;
+                (void)bind_moe_layer_weights(binder, 0, real_config, moe_refs);
+                bool refused = false;
+                try {
+                    (void)std::move(binder).finish();
+                } catch (const ArtifactError&) {
+                    refused = true;
+                }
+                check(refused, "S8 conflict: bank Pinned + Device on one Binder refuses");
+            }
+        } catch (const std::exception& e) {
+            check(false, (std::string("S8 placement prototype threw: ") + e.what()).c_str());
         }
     }
 
