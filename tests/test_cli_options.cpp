@@ -253,6 +253,10 @@ int main() {
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "k8v4"});
     failures += check(k8v4.kv_cache == ninfer::KvCacheStorage::Fp8KeyNvfp4Value,
                       "--kv-dtype k8v4 did not select asymmetric K8V4 KV");
+    const ninfer::cli::Options k8i4 =
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "k8i4"});
+    failures += check(k8i4.kv_cache == ninfer::KvCacheStorage::Int8KeyInt4Value,
+                      "--kv-dtype k8i4 did not select asymmetric K8I4 KV");
     const std::string help = ninfer::cli::usage_text("ninfer-cli");
     failures +=
         check(help.find("nvfp4") != std::string::npos && help.find("k8v4") != std::string::npos,
@@ -283,7 +287,20 @@ int main() {
                                        "--lookup-ngram", "5"});
                       }) && help.find("--lookup-ngram") == std::string::npos,
                       "CLI still accepts or advertises the removed --lookup-ngram");
-    // N-gram copy drafting: off by default, 15 is the only window, and it rides DFlash2.
+    for (const char* window : {"2", "7"}) {
+        const auto lookup = parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                   "--ngram-draft-tokens", window});
+        failures += check(lookup.speculative.backend == ninfer::SpeculativeBackend::None &&
+                              lookup.speculative.ngram_draft_tokens == std::stoul(window),
+                          "standalone lookup must not select a neural drafter");
+    }
+    for (const char* window : {"1", "8"}) {
+        failures += check(rejects([window] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                           "--ngram-draft-tokens", window});
+                          }),
+                          "invalid standalone lookup width");
+    }
     failures += check(route_defaults.speculative.ngram_draft_tokens == 0 &&
                           route_defaults.speculative.ngram_min_match == 12,
                       "n-gram copy drafting is on by default or its minimum match moved");

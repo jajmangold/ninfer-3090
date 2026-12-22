@@ -796,6 +796,9 @@ int main() {
     const ServeOptions k8v4 = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "k8v4"});
     failures += check(k8v4.kv_cache == ninfer::KvCacheStorage::Fp8KeyNvfp4Value,
                       "--kv-dtype k8v4 did not select asymmetric K8V4 KV");
+    const ServeOptions k8i4 = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "k8i4"});
+    failures += check(k8i4.kv_cache == ninfer::KvCacheStorage::Int8KeyInt4Value,
+                      "--kv-dtype k8i4 did not select asymmetric K8I4 KV");
     {
         // A per-layer INT8-family spec: runs FORMATxCOUNT in layer order, canonicalised by
         // format_kv_layer_spec, with the MTP cache at int8; a uniform spec is the plain format.
@@ -1237,6 +1240,12 @@ int main() {
         failures += check(serve_rejects({"ninfer-serve", "model.ninfer", flag, "1048577"}, "out of range"),
                           "a MiB flag accepted a value above the planners' arithmetic domain");
     }
+    const auto lookup_engine =
+        make_engine_options(parse({"ninfer-serve", "model.ninfer", "--ngram-draft-tokens", "3",
+                                   "--max-concurrency", "1"}));
+    failures += check(lookup_engine.speculative.ngram_draft_tokens == 3 &&
+                          lookup_engine.speculative.backend == ninfer::SpeculativeBackend::None,
+                      "standalone MiniCPM5 lookup options did not reach the engine");
     failures += check(serve_rejects({"ninfer-serve", "model.ninfer", "--ngram-draft-tokens", "15"},
                                     "--spec dflash2"),
                       "serve accepted n-gram copy drafting without a drafter");

@@ -141,6 +141,7 @@ public:
     void set_stage_runtime(StageRuntime* runtime) noexcept { stage_runtime_ = runtime; }
 
     // Debug probes for NaN/Inf/overflow (--numeric-tripwire). Null, the default, launches nothing.
+    void set_lookup_verification() noexcept { lookup_verification_ = true; }
     void set_tripwire(NumericTripwire* tripwire) noexcept { tripwire_ = tripwire; }
     // A verification batch over a draft tree (ninfer/ops/draft_tree.h): the ancestor masks I64
     // [W,B] its attention applies; null for the sequential block.
@@ -330,9 +331,12 @@ private:
     // work column by column, so one call covers every member; the core attends one sequence's
     // columns (this card's bindings) to its own cache. `a` is the core's output [head_dim,
     // q_heads, T], which attention_output gates, projects and adds to the residual `x`.
-    void attention_core(int index, Tensor query, Tensor key, Tensor value, Tensor a);
+    // Return true when the merge consumed the gate before the output projection.
+    bool attention_core(int index, Tensor query, Tensor key, Tensor value, Tensor a,
+                        const Tensor* gate = nullptr);
     // attention_core's causal attention over the cache, without value centring.
-    void attention_core_cached(int index, Tensor query, Tensor key, Tensor value, Tensor a, int T);
+    bool attention_core_cached(int index, Tensor query, Tensor key, Tensor value, Tensor a, int T,
+                               const Tensor* gate);
     void attention_output(const BlockParameters& weights, Tensor gate, Tensor a, Tensor& x,
                           Phase phase, Tensor output = Tensor{});
     // Glimmer (docs/maintainer/glimmer-model.md): the weightless norm after the embedding gather, the
@@ -547,6 +551,7 @@ private:
     const LogprobsOutput* logprobs_             = nullptr;
     const MtpParameters* mtp_                   = nullptr;
     StageRuntime* stage_runtime_                = nullptr;
+    bool lookup_verification_                   = false;
     NumericTripwire* tripwire_                  = nullptr;
 };
 

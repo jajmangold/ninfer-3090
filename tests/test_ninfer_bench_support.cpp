@@ -136,6 +136,11 @@ int test_cli_contract() {
         expect(parsed.output == qb::OutputFormat::Json && parsed.output_file == "report.json",
                "output settings");
 
+    const auto lookup = parse_for_test({"ninfer_bench", "--weights", "model.ninfer",
+                                        "--ngram-draft-tokens", "3"});
+    failures += expect(lookup.speculative.ngram_draft_tokens == 3 &&
+                           lookup.speculative.backend == ninfer::SpeculativeBackend::None,
+                       "standalone lookup options");
     const auto ngram =
         parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--spec", "dflash2",
                         "--draft-tokens", "7", "--ngram-draft-tokens", "15", "--ngram-min-match",
@@ -205,6 +210,9 @@ int test_cli_contract() {
     const qb::BenchOptions k8v4 =
         parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--kv-dtype", "k8v4"});
     failures += expect(k8v4.kv_cache == ninfer::KvCacheStorage::Fp8KeyNvfp4Value, "K8V4 KV");
+    const qb::BenchOptions k8i4 =
+        parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--kv-dtype", "k8i4"});
+    failures += expect(k8i4.kv_cache == ninfer::KvCacheStorage::Int8KeyInt4Value, "K8I4 KV");
     failures += expect(qb::usage_text("ninfer_bench").find("nvfp4|k8v4") != std::string::npos,
                        "benchmark help omits new KV modes");
     const qb::BenchOptions route_defaults =
