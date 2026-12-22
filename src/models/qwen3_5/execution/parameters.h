@@ -130,7 +130,12 @@ struct DynamicConvParameters {
     LinearParameters kernel_projection;
 };
 
+struct DSparkProjections {
+    LinearParameters query, key, value, gate, up;
+};
+
 struct DraftBlockParameters {
+    std::optional<DSparkProjections> dspark;
     Tensor input_norm, post_attention_norm;
     LinearParameters query_key_value, context_key, context_value;
     Tensor query_norm, key_norm;
@@ -144,7 +149,13 @@ struct SelectorParameters {
     Tensor predecessor_codebook, successor_codebook;
 };
 
+struct DSparkParameters {
+    Tensor markov_w1, markov_w2;
+    std::optional<Tensor> mask_embedding;
+};
+
 struct DraftParameters {
+    std::optional<DSparkParameters> dspark;
     LinearParameters feature_projection;
     Tensor context_norm, final_norm;
     std::vector<DraftBlockParameters> layers;

@@ -76,6 +76,10 @@ enum class KvCacheStorage : std::uint8_t {
     // group-64 FP16 scale, paired with rk8v4's packed signed int4 group-32 value plane. Opt-in
     // through --kv-dtype rk4v4.
     RotatedLloyd4KeyInt4Value,
+    // k8i4: plain (unrotated) INT8 keys over group-64 FP16 scales with a packed signed int4
+    // value plane over group-32 scales; D128 profiles only ([128,32,2] Muse Glimmer 1.5).
+    // Opt-in through --kv-dtype k8i4.
+    Int8KeyInt4Value,
 };
 
 // A per-layer KV cache (--kv-dtype rk4v4x8,int8x8): the storage of each full-attention layer of the
@@ -244,20 +248,19 @@ struct SpeculativeOptions {
     // window is never accepted and then ignored.
     bool dspark_window_explicit = false;
     ProposalHead proposal_head = ProposalHead::Full;
-    // N-gram copy drafting beside DFlash2: when the committed text's tail already occurred in the
-    // request (its prompt, a tool result or its own output), a round verifies what followed it,
-    // up to this many drafts, instead of the draft model's proposal. Verification licenses every
-    // token, so a wrong copy costs throughput and never changes output. 0 disables it. The product
-    // flags accept only 15; the Engine accepts 1..15 at least draft_tokens so benchmarks can measure
-    // other verify widths. Requires DFlash2.
+    // Verify a continuation copied from an earlier occurrence of the committed suffix.
+    // Zero disables copying. Standalone MiniCPM5 generation accepts 2..7 with backend
+    // None, one lane, uniform K8I4 and context up to 8192. Only eligible greedy steps
+    // use lookup. With DFlash2 the product selects 15 and the Engine also accepts
+    // smaller positive widths at least as large as draft_tokens.
     std::uint32_t ngram_draft_tokens = 0;
     // Tail tokens a copy must match before it is proposed, 4..64.
     std::uint32_t ngram_min_match = 12;
-    // Adaptive draft window beside DFlash2: a second, narrower neural round family of this many
+    // Adaptive draft window beside DFlash2 or MiniCPM5 DSpark: a second, narrower neural round family of this many
     // drafts is captured next to the `draft_tokens` one, and each round runs whichever the
     // requests' recent acceptance favours. Only the captured window changes a round's cost (a
     // captured graph executes every column whatever the live extent), hence two graphs. 0 disables
-    // it. Must be below `draft_tokens`; the product flag accepts 0 or 3. Requires DFlash2.
+    // it. Must be below `draft_tokens`.
     std::uint32_t adaptive_draft_tokens = 0;
     // MTP drafts per round by how many requests decode together (--mtp-batch-drafts): entry i is the round's drafts
     // when i + 1 requests share it, and the last entry repeats for wider batches. Each entry is 0..draft_tokens; 0

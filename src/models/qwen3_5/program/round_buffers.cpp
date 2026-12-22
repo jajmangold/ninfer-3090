@@ -50,6 +50,11 @@ void validate_spec(const RoundStateSpec& spec) {
         throw std::invalid_argument(
             "RoundState DFlash draft window exceeds the decode frame domain");
     }
+    if (spec.lookup_width && (spec.backend != SpeculativeBackend::None || spec.causal_scoring ||
+                              spec.batch_capacity != 1 || spec.lookup_width < 3 ||
+                              spec.lookup_width > kMaximumConcurrency)) {
+        throw std::invalid_argument("invalid standalone lookup frame");
+    }
     if (spec.batch_capacity == 0 || spec.batch_capacity > kMaximumConcurrency) {
         throw std::invalid_argument("RoundState batch capacity must be in [1,8]");
     }
@@ -69,18 +74,18 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
     RoundStateLayout layout;
     layout.spec = spec;
     if (!spec.causal_scoring && (spec.backend == SpeculativeBackend::None || spec.mtp_plain_rounds)) {
+        const auto columns                  = std::max(spec.batch_capacity, spec.lookup_width);
         OrdinaryDecodeStateLayout& ordinary = layout.ordinary.emplace();
         ordinary.ingress =
             builder.add(sizeof(OrdinaryDecodeIngress), 256, "ordinary decode ingress");
         ordinary.egress = builder.add(sizeof(OrdinaryDecodeEgress), 256, "ordinary decode egress");
-        ordinary.logits = add_tensor(
-            builder, DType::BF16,
-            {spec.output_rows, checked_i32(spec.batch_capacity, "RoundState batch capacity")},
-            "ordinary decode logits");
-        ordinary.hidden =
+        ordinary.logits =
             add_tensor(builder, DType::BF16,
-                       {spec.hidden, checked_i32(spec.batch_capacity, "RoundState batch capacity")},
-                       "ordinary decode hidden");
+                       {spec.output_rows, checked_i32(columns, "RoundState batch capacity")},
+                       "ordinary decode logits");
+        ordinary.hidden = add_tensor(
+            builder, DType::BF16, {spec.hidden, checked_i32(columns, "RoundState batch capacity")},
+            "ordinary decode hidden");
     }
     if (!spec.causal_scoring) {
         layout.token    = add_tensor(builder, DType::I32, {1}, "step token");
@@ -127,6 +132,9 @@ OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
     const auto ingress_tensor = [&](std::size_t offset, DType dtype) {
         return Tensor(static_cast<unsigned char*>(ingress.data) + offset, dtype, {count});
     };
+    lookup_width    = Tensor(static_cast<unsigned char*>(ingress.data) +
+                                 offsetof(OrdinaryDecodeIngress, lookup_width),
+                             DType::I32, {1});
     tokens          = ingress_tensor(offsetof(OrdinaryDecodeIngress, tokens), DType::I32);
     cache_positions = ingress_tensor(offsetof(OrdinaryDecodeIngress, cache_positions), DType::I32);
     rope_positions  = ingress_tensor(offsetof(OrdinaryDecodeIngress, rope_positions), DType::I32);
@@ -246,10 +254,12 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
             builder.add(sizeof(DFlashDecodeEgress), kArenaAlign, "DFlash decode egress");
         const auto batch = checked_i32(layout.spec.batch_capacity,
                                        "RoundState DFlash batch capacity exceeds int32");
+        // DSpark predicts from the anchor. The target still verifies K+1 columns.
+        const auto proposal_width = layout.spec.backend == SpeculativeBackend::DSpark ? columns - 1 : columns;
         decode.proposal_ids =
-            add_tensor(builder, DType::I32, {columns, batch}, "DFlash proposal ids");
+            add_tensor(builder, DType::I32, {proposal_width, batch}, "DFlash proposal ids");
         decode.proposal_positions =
-            add_tensor(builder, DType::I32, {columns, batch}, "DFlash proposal positions");
+            add_tensor(builder, DType::I32, {proposal_width, batch}, "DFlash proposal positions");
         decode.verify_positions =
             add_tensor(builder, DType::I32, {columns, batch}, "target verify cache positions");
         if (layout.spec.backend == SpeculativeBackend::DFlash2) {
@@ -491,9 +501,12 @@ DFlashDecodeState DFlashDecodeState::narrowed(std::uint32_t k) const {
     const auto drafts        = static_cast<std::int32_t>(k);
     const auto width         = drafts + 1;
     const auto rows          = draft_tokens.ne[1];
+    const auto proposal_width = proposal_ids.ne[0] == draft_tokens.ne[0] ? drafts : width;
+    for (Tensor* tensor : {&result.proposal_ids, &result.proposal_positions}) {
+        *tensor = Tensor(tensor->data, tensor->dtype, {proposal_width, rows});
+    }
     for (Tensor* tensor :
-         {&result.target_rope_positions, &result.licensed_tokens, &result.proposal_ids,
-          &result.proposal_positions, &result.verify_positions, &result.verify_ids,
+         {&result.target_rope_positions, &result.licensed_tokens, &result.verify_positions, &result.verify_ids,
           &result.target_argmax, &result.append_positions}) {
         *tensor = Tensor(tensor->data, tensor->dtype, {width, rows});
     }
@@ -514,7 +527,8 @@ DFlashDecodeState DFlashDecodeState::narrowed(std::uint32_t k) const {
 RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
     if (!layout.complete) { throw std::invalid_argument("RoundState layout is incomplete"); }
     if (layout.ordinary) {
-        ordinary.emplace(backing, *layout.ordinary, layout.spec.batch_capacity);
+        ordinary.emplace(backing, *layout.ordinary,
+                         std::max(layout.spec.batch_capacity, layout.spec.lookup_width));
     }
     if (layout.score_decode) {
         score_decode.emplace(backing, *layout.score_decode, layout.spec.score_decode_width);

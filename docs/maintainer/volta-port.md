@@ -44,6 +44,50 @@ kernel that spends its time in `mma` runs at roughly 6-9 TFLOP/s on a V100 inste
 - `cp.async` is a synchronous copy, so the multi-stage global-to-shared pipelines lose their
   overlap. Occupancy hides some of it.
 
+### Single-token Q8 projections and rotary embedding
+
+For the 8704-by-2048 packed Q8 input projection and the 2048-by-4096 Q8 residual
+projection, Volta uses the direct A16 GEMV with one warp per output row, four-way loop
+unrolling and respectively eight and four rows per CTA. The input projection stores
+Q, K, gate and V into their separate buffers. Both routes retain FP32 accumulation
+and BF16 outputs. No extra workspace or activation quantization is needed.
+
+For a single token with 32 query heads and two key heads and full 128-dimensional
+rotation, the generic rotary kernel distributes the 34 heads across nine CTAs.
+Each CTA computes its own sin/cos values using the existing frequency formula.
+
+### Top-16 expert decode
+
+With FP32 accumulation and 16 routed experts, the Q4 gate/up kernel assigns four
+warps to consecutive rows of a single selected expert or the shared expert. Each
+warp reads the 2048 BF16 input elements directly. The Q6 down projection uses one
+warp per path, sharing FP32 activation loads across four output rows per warp.
+These schedules keep the original row reductions and residual accumulation order.
+The optional DP4A kernels retain their single-row layouts.
+
+### Single-token k8i4 attention
+
+For global causal attention with 32 query heads, two KV heads and head dimension 128,
+a single row and column with at most 8,192 reserved visible keys uses
+`k8i4_decode_sm70.cuh`. Four warps per block share packed cache reads across two
+adjacent query heads. Each warp scores four keys using eight lanes per key and
+applies the FP16 scales in FP32. Each warp loads packed values and their scales
+before scoring the keys. The score reduction leaves the same score in all eight
+lanes for a key, so two shuffle steps suffice to find the maximum across four
+keys. Each head has its own softmax state and contributes separate partials to
+the merge. The block synchronizes after reading those partials only when another
+split will reuse their shared storage.
+
+The producer and merge derive the same split size from the live length on device.
+Up to 512 live keys they use 16-key splits when the partial buffers have space.
+Otherwise, up to 1,024 live keys they try 32-key splits. The standard partition
+applies when neither fits or the row is longer. The append, workspace reservation
+and CUDA Graph node count stay the same. The different FP32 reduction order can
+change BF16 rounding.
+
+Larger reservations retain grouped attention to share KV reads across query heads.
+That path stages dequantized values in BF16, so rounding can differ even on short prompts.
+
 ### Decode
 
 Measured on a V100-PCIE-32GB (OCuLink Gen3 x4, 200 W cap, 879 GB/s sustained read from

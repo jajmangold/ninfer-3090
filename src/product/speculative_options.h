@@ -85,9 +85,9 @@ inline constexpr std::uint32_t kProductAdaptiveDraftTokens = 3;
 
 inline void validate_adaptive_cli_options(const SpeculativeOptions& options) {
     if (options.adaptive_draft_tokens == 0) { return; }
-    if (options.backend != SpeculativeBackend::DFlash2) {
-        throw std::invalid_argument(
-            "--adaptive-draft-tokens switches DFlash2 draft windows and requires --spec dflash2");
+    if (options.backend != SpeculativeBackend::DFlash2 &&
+        options.backend != SpeculativeBackend::DSpark) {
+        throw std::invalid_argument("--adaptive-draft-tokens requires --spec dflash2 or dspark");
     }
     if (options.draft_tokens <= options.adaptive_draft_tokens) {
         throw std::invalid_argument("--adaptive-draft-tokens " +
@@ -101,10 +101,14 @@ inline void validate_ngram_cli_options(const SpeculativeOptions& options) {
         throw std::invalid_argument("--ngram-min-match must be in [4,64]");
     }
     if (options.ngram_draft_tokens == 0) { return; }
+    if (options.backend == SpeculativeBackend::None && options.ngram_draft_tokens >= 2 &&
+        options.ngram_draft_tokens <= 7) {
+        return;
+    }
     if (options.ngram_draft_tokens != kProductNgramDraftTokens) {
-        throw std::invalid_argument(
-            "--ngram-draft-tokens must be 0 (off) or 15; wider copy windows (31, 63) are not "
-            "built yet");
+        throw std::invalid_argument("--ngram-draft-tokens must be 0 (off), 2..7 (standalone "
+                                    "MiniCPM5) or 15; wider copy windows (31, 63) are not "
+                                    "built yet");
     }
     if (options.backend != SpeculativeBackend::DFlash2 && options.backend != SpeculativeBackend::Mtp) {
         throw std::invalid_argument(
@@ -203,8 +207,8 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options, 
         if (options.draft_tokens == 0 || options.draft_tokens > 7) {
             throw std::invalid_argument("--spec dspark takes --draft-tokens in [1,7] (default " + std::to_string(kDSparkDefaultDraftTokens) + ")");
         }
-        if (options.ngram_draft_tokens != 0 || options.adaptive_draft_tokens != 0) {
-            throw std::invalid_argument("--spec dspark takes no n-gram or adaptive draft windows");
+        if (options.ngram_draft_tokens != 0) {
+            throw std::invalid_argument("--spec dspark takes no n-gram window");
         }
         return;
     }

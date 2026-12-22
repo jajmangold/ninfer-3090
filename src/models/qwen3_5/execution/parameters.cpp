@@ -220,9 +220,15 @@ public:
 
     FfnParameters ffn(const BlockWeights& w) const {
         if (const auto* d = std::get_if<DenseWeights>(&w.ffn)) { return dense(*d); }
-        const auto& moe = std::get<MoeWeights>(w.ffn);
-        if (std::get<MoeConfig>(model_.config().text.ffn).num_experts_per_tok != 8) {
+        const auto& moe     = std::get<MoeWeights>(w.ffn);
+        const auto& text    = model_.config().text;
+        const auto& moe_cfg = std::get<MoeConfig>(text.ffn);
+        const bool minicpm  = text.architecture == Architecture::MiniCPM5;
+        if (!minicpm && moe_cfg.num_experts_per_tok != 8) {
             throw std::invalid_argument("SparseMoe implements top-8 routing");
+        }
+        if (minicpm && moe_cfg.num_experts_per_tok != 16) {
+            throw std::invalid_argument("MiniCPM5 SparseMoe implements top-16 routing");
         }
         std::vector<ops::WeightInput> gate_up, down;
         gate_up.reserve(2 * moe.experts.size());
@@ -233,6 +239,18 @@ public:
             down.push_back(model_.input(expert.down));
         }
         return with_context(model_.weight(moe.router).name, [&] {
+            if (minicpm) {
+                // Sigmoid+bias routing (selection by sigmoid+bias, weights normalized and scaled)
+                // with an ungated shared expert: no shared-score row is consumed.
+                static const WeightView empty_view{};
+                const ops::SparseMoeRouting routing{static_cast<std::int32_t>(moe_cfg.num_experts),
+                                                    static_cast<std::int32_t>(moe_cfg.num_experts_per_tok),
+                                                    text.minicpm5->routed_scaling_factor, true, false};
+                return ops::prepare_sparse_moe_weights(
+                    model_.input(moe.router), ops::WeightInput{empty_view}, gate_up, down,
+                    model_.input(moe.shared.gate), model_.input(moe.shared.up),
+                    model_.input(moe.shared.down), tensor(moe.router_bias), routing);
+            }
             return ops::prepare_sparse_moe_weights(
                 model_.input(moe.router), model_.input(moe.shared_score), gate_up, down,
                 model_.input(moe.shared.gate), model_.input(moe.shared.up),
@@ -397,6 +415,12 @@ public:
 
     DraftParameters draft(const DraftWeights& w) const {
         DraftParameters out;
+        if (w.dspark) {
+            auto& spark = out.dspark.emplace();
+            spark.markov_w1 = tensor(w.dspark->markov_w1);
+            spark.markov_w2 = tensor(w.dspark->markov_w2);
+            if (w.dspark->mask_embedding) { spark.mask_embedding = tensor(*w.dspark->mask_embedding); }
+        }
         out.feature_projection = linear(w.feature_projection);
         out.context_norm       = tensor(w.context_norm);
         out.final_norm         = tensor(w.final_norm);
@@ -412,14 +436,21 @@ public:
                     DraftBlockParameters result;
                     result.input_norm          = tensor(layer.input_norm);
                     result.post_attention_norm = tensor(layer.post_attention_norm);
-                    result.query_key_value     = ops::prepare_attn_input_proj_weights(
-                        model_.input(a.query), model_.input(a.key), model_.input(a.value));
+                    if (w.dspark) {
+                        result.dspark = DSparkProjections{linear(a.query), linear(a.key),
+                                                         linear(a.value), linear(layer.mlp.gate),
+                                                         linear(layer.mlp.up)};
+                        result.mlp.down = linear(layer.mlp.down);
+                    } else {
+                        result.query_key_value = ops::prepare_attn_input_proj_weights(
+                            model_.input(a.query), model_.input(a.key), model_.input(a.value));
+                        result.mlp = dense(layer.mlp);
+                    }
                     result.context_key   = linear(a.context_key);
                     result.context_value = linear(a.context_value);
                     result.query_norm    = tensor(a.query_norm);
                     result.key_norm      = tensor(a.key_norm);
                     result.output        = linear(a.output);
-                    result.mlp           = dense(layer.mlp);
                     if (layer.attention_conv) {
                         result.attention_conv = convolution(*layer.attention_conv);
                     }

@@ -1,9 +1,9 @@
 """Strict GGUF v3 reader: metadata, tensor regions, split files and bounded range reads.
 
-Only the tensor types the converter can store exactly are admitted: F32, F16 and BF16 as direct
-values, and the GGML block formats registered in ``tools.artifact.formats``. Any other type is
-rejected rather than guessed. Files are read with positional reads of at most ``READ_CHUNK_BYTES``;
-nothing is memory-mapped, so a 30 GB shard costs no address space or page-cache pinning.
+Supported source types include F32, F16 and BF16 as direct values, and the GGML block formats
+registered in ``tools.artifact.formats``. Q4_0 is decode-only. Files are read with positional reads
+of at most ``READ_CHUNK_BYTES``. Nothing is memory-mapped, so a 30 GB shard costs no address space
+or page-cache pinning.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ class GgufError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class GgmlType:
-    """A tensor type the converter can store: direct words or an exact block format."""
+    """A source tensor type available as direct words or decoded blocks."""
 
     id: int
     name: str
@@ -67,6 +67,10 @@ GGML_TYPES = {
         for spec in GGML_BLOCK_FORMATS.values()
     },
 }
+
+# Q4_0 can supply values to a conversion but has no native artifact block layout.
+_Q4_0 = GgmlType(2, "Q4_0", 32, 18, "ggml_q4_0")
+_SOURCE_TYPES = {**GGML_TYPES, _Q4_0.id: _Q4_0}
 
 # GGUF metadata value types: (struct code, byte width) for scalars; 8 string, 9 array.
 _SCALARS = {
@@ -226,11 +230,11 @@ class GgufFile:
 
     def _tensor(self, name: str, ne: tuple[int, ...], type_id: int, offset: int):
         try:
-            kind = GGML_TYPES[type_id]
+            kind = _SOURCE_TYPES[type_id]
         except KeyError:
             raise GgufError(
                 f"{self.path}: {name}: GGML type {type_id} is not supported "
-                f"(supported: {sorted(GGML_TYPES)})"
+                f"(supported: {sorted(_SOURCE_TYPES)})"
             ) from None
         if any(dim <= 0 for dim in ne):
             raise GgufError(f"{self.path}: {name}: dimensions must be positive, got {ne}")
@@ -416,7 +420,14 @@ class GgufModel:
             return torch.frombuffer(bytearray(raw), dtype=kind.dtype)
         first, last = begin // kind.block_elems, -(-end // kind.block_elems)
         raw = self.read_range(tensor, first * kind.block_bytes, last * kind.block_bytes)
-        values = decode_blocks(kind.format, raw)
+        if kind == _Q4_0:
+            blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 18)
+            scale = blocks[:, :2].view("<f2").astype(np.float32)
+            codes = blocks[:, 2:]
+            levels = np.concatenate((codes & 15, codes >> 4), axis=1)
+            values = ((levels.astype(np.float32) - 8) * scale).reshape(-1)
+        else:
+            values = decode_blocks(kind.format, raw)
         low = begin - first * kind.block_elems
         return torch.from_numpy(values[low : low + end - begin].copy())
 
@@ -431,7 +442,7 @@ def tensor_source(
     """A logical view of one GGUF tensor in its own row-major order, with identical bytes.
 
     *rows* selects ``[begin, end)`` of the ``[rows, ne[0]]`` matrix view; *shape* reshapes the
-    selection without moving bytes. Block-format tensors also expose their exact rows through
+    selection without moving bytes. Artifact-compatible block tensors also expose their exact rows through
     ``read_encoded``; their scales live inside the blocks, so ``EncodedRows.scales`` is empty.
     """
     tensor = model.tensor(name)
@@ -451,7 +462,7 @@ def tensor_source(
         return model.read_values(tensor, base + begin, base + end)
 
     read_encoded = None
-    if tensor.type.dtype is None:
+    if tensor.type.dtype is None and tensor.type != _Q4_0:
 
         def read_encoded(begin: int, end: int) -> EncodedRows:
             if not 0 <= begin <= end <= last - first:

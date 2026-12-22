@@ -230,6 +230,25 @@ void test_measured_costs() {
             "unreliable measured costs do not override the prior");
 }
 
+void test_measured_start() {
+    DraftWindowTuning tuning;
+    tuning.measure_first = true;
+    tuning.minimum_cost_samples = 4;
+    DraftWindowSelector selector(1, 3, tuning);
+    RoundCostEstimate wide, narrow;
+    const std::array low{lane_with(30, 3, 0)};
+    const std::array high{lane_with(30, 3, 3)};
+    for (int i = 0; i < 4; ++i) {
+        require(selector.choose(low, narrow, wide) == 3, "missing wide probe");
+        wide.observe(10);
+        require(selector.choose(low, narrow, wide) == 1, "missing narrow probe");
+        narrow.observe(7);
+    }
+    require(selector.choose(low, narrow, wide) == 1, "low acceptance should favor cheap rounds");
+    selector.reset();
+    require(selector.choose(high, narrow, wide) == 3, "reuse measured costs after reset");
+}
+
 } // namespace
 
 int main() {
@@ -242,6 +261,7 @@ int main() {
         test_absent_second_profile();
         test_boundaries();
         test_measured_costs();
+        test_measured_start();
         std::cout << "draft window policy tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

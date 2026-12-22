@@ -215,15 +215,15 @@ The table lists executable defaults. The examples above select INT8 KV and MTP3.
 | `--mxfp8-experts auto\|on\|off` | Inkling-2 only. **Exact**: the output is the same, bit for bit. The artifact keeps layers 20-23's experts in BF16 (7.6 GiB); they are the checkpoint's MXFP8 values, so `on` re-encodes them at load to MXFP8 (3.9 GiB), read from the file and never uploaded as BF16. `auto` does so when the BF16 weights would leave less than 4 GiB of the GPU free: on an RTX 3090 that is what lets DSpark, vision and long context fit. A Tesla V100 (`sm_70`) always re-encodes under `auto`: its MXFP8 kernels are faster (12 chats +1.5% plain, +1.8% DSpark at 262,144) and free 3.6 GiB. Startup refuses if a value is not exactly MXFP8. See [the Inkling-2 notes](maintainer/inkling2-model.md#mxfp8-experts) | `auto` |
 | `--no-split-attention` | Inkling-2 only. Decode and DSpark verification split each attention column's keys into blocks of 256 by default (FP32, but the softmax sums run in another order, so the last bits differ past 256 visible keys; 1.4x decode at 1K context, 2.4x at 16K). This flag keeps the single-block kernel and reproduces earlier builds bit for bit; see [the Inkling-2 notes](maintainer/inkling2-model.md#split-decode-attention) | off (split) |
 | `--prefill-math tc\|fp32` | Inkling-2 only. Prefill forwards of 64 or more columns run on the FP16 tensor cores with FP32 accumulation by default (`tc`: about five times the FP32 prefill's speed; **lossy**, at the noise floor of an FP32 reordering of the sums). `fp32` keeps the exact FP32 prefill. With `--kv-dtype fp32` the default is `fp32`; an explicit `tc` there runs the tensor cores over FP32 rings (not exact). Decode is FP32 either way; see [the Inkling-2 notes](maintainer/inkling2-model.md#tensor-core-prefill) | `tc` (with `--kv-dtype fp32`: `fp32`) |
-| `--spec mtp\|dflash\|dflash2\|dspark` | speculative backend; see [Speculative decoding](#speculative-decoding) (`dspark`: Inkling-2, greedy and sampled requests, `--draft-tokens` default 7 on V100 (`sm_70`) builds and 3 elsewhere, with `--draft-min-p` and `--dspark-adaptive`) | off |
+| `--spec mtp\|dflash\|dflash2\|dspark` | speculative backend; see [Speculative decoding](#speculative-decoding) (`dspark` supports greedy drafting for MiniCPM5 and greedy or sampled drafting for Inkling-2, `--draft-tokens` default 7 on V100 (`sm_70`) builds and 3 elsewhere, with `--draft-min-p` and `--dspark-adaptive`) | off |
 | `--draft-min-p P` | Inkling-2 `--spec dspark`: a round's drafts stop before the first whose drafter probability is under P, in [0,1); `0` keeps every draft. Only speed changes, never the output | `0.5` |
 | `--dspark-adaptive on\|off` | Inkling-2 `--spec dspark`: each round drafts 1 to `--draft-tokens`, the count recent acceptance and measured round costs favour; `off` drafts `--draft-tokens` every round. Only speed changes | `on` |
 | `--dspark-window auto\|N` | Inkling-2 `--spec dspark` only (refused otherwise, `auto` included): the drafter's global layer attends over the last N context positions (`0`: the whole context; else at least the drafter's sliding window). Only the drafts change, never the output. `auto` keeps the whole context when it fits beside `--max-context` and falls back to 32768, then 16384 | `auto` |
 | `--draft-model DIR` | `--spec dflash2` with Inkling-2 or Qwen4-35B-A3B only (refused otherwise): drafts with a DFlash2 drafter read from its Hugging Face release directory (`config.json` and `model.safetensors`). Inkling-2: Inco's (`incoai/Inkling-2-Mini-DFlash2`) in DSpark's place, with DSpark's round options and defaults. Qwen4-35B-A3B: RadixArk's (`RadixArk/Qwen4-35B-A3B-Dflash2`) beside MTP, with MTP's options (`--mtp-joint-acceptance`, `--cpu-verify-misses`, ...), `--draft-tokens 7` and `--draft-min-p` (default 0.5); one request at a time. `--draft-tokens` 1 to 7; only the speed changes, never the output. See [Speculative decoding](#speculative-decoding) | unset |
-| `--draft-tokens N` | `1..15` for MTP, DFlash and DFlash2 (Inkling-2 `--spec dflash2 --draft-model`: `1..7`) | unset |
+| `--draft-tokens N` | `1..7` for DSpark, `1..15` for MTP, DFlash and DFlash2 (Inkling-2 `--spec dflash2 --draft-model`: `1..7`) | unset |
 | `--lm-head-draft` | optimized proposal head; implied by `--spec`, accepted for compatibility | on with `--spec` |
-| `--ngram-draft-tokens 0\|15` | n-gram copy drafting beside `--spec dflash2` (or `--spec mtp` on Qwen4-35B-A3B): when the text being written already appeared in the request (the prompt, a tool result -- including `cat -n` numbered ones -- or the output so far), a round verifies up to 15 copied tokens instead of the draft model's proposal; verification licenses every token, so a wrong copy costs speed, never output. Copies run at one or two lanes in a round. Qwen4-35B-A3B (`--draft-model`, one request) copies up to 7 tokens a round on an RTX 3090 and 15 on a Tesla V100, which keeps greedy output bit for bit the plain decode's; see [Speculative decoding](#n-gram-copy-drafting) | `0` (off) |
-| `--adaptive-draft-tokens 0\|N` | adaptive draft window beside `--spec dflash2` with `--draft-tokens` above N: a second, narrower neural round (N drafts; 3 for the Qwen3.5 models, 7 beside `--draft-tokens 15` for Muse Glimmer) is captured next to the configured one and a round runs it when the requests' recent acceptance is low, since a captured graph costs the same however few drafts are live and only its captured width matters; it costs one more set of CUDA Graphs (startup refuses when they do not fit; it is not available at the concurrency where DFlash2 itself does not fit) and the target still verifies every token. Experimental: measured on an RTX 3090 at +2.9% on a low-acceptance prompt and no worse than -0.5% elsewhere, short of the +5% aimed for, and it can change greedy output; see [Adaptive draft window](#adaptive-draft-window) | `0` (off) |
+| `--ngram-draft-tokens 0\|2..7\|15` | 2..7 enables standalone MiniCPM5 lookup (one lane, K8I4, context up to 8192). 15 enables copy drafting beside `--spec dflash2` (or `--spec mtp` on Qwen4-35B-A3B): when the text being written already appeared in the request (the prompt, a tool result -- including `cat -n` numbered ones -- or the output so far), a round verifies up to 15 copied tokens instead of the draft model's proposal; verification licenses every token, so a wrong copy costs speed, never output. Copies run at one or two lanes in a round. Qwen4-35B-A3B (`--draft-model`, one request) copies up to 7 tokens a round on an RTX 3090 and 15 on a Tesla V100, which keeps greedy output bit for bit the plain decode's; see [Speculative decoding](#n-gram-copy-drafting) | `0` (off) |
+| `--adaptive-draft-tokens 0\|N` | adaptive draft window for DFlash2 or MiniCPM5 DSpark with `--draft-tokens` above N: a second, narrower neural round (N drafts; 3 for the Qwen3.5 models, 7 beside `--draft-tokens 15` for Muse Glimmer) is captured next to the configured one and a round runs it when the requests' recent acceptance is low, since a captured graph costs the same however few drafts are live and only its captured width matters; it costs one more set of CUDA Graphs (startup refuses when they do not fit; it is not available at the concurrency where DFlash2 itself does not fit) and the target still verifies every token. Experimental: measured on an RTX 3090 at +2.9% on a low-acceptance prompt and no worse than -0.5% elsewhere, short of the +5% aimed for, and it can change greedy output; see [Adaptive draft window](#adaptive-draft-window) | `0` (off) |
 | `--mtp-batch-drafts auto\|off\|N,N,...` | MTP drafts per round by how many requests decode together, beside `--spec mtp`: entry i is for i + 1 requests (the last repeats), each `0..--draft-tokens`; `0` decodes a plain step that still advances the MTP head, so drafting resumes from full history when the batch narrows. A batch verifies every request's drafts, and on a mixture-of-experts model their routed experts then cover most of the bank, so wide batches gain from fewer drafts. Output is unchanged. `auto` uses the measured table where there is one (Qwen3.6-35B-A3B on a Tesla V100: `3,3,1,1,0`, [measurements](tesla-v100.md#qwen36-35b-a3b)), else `--draft-tokens` at every width; `off` always does. Each batch width captures only its own window's CUDA Graphs, so the graph count stays about the same | `auto` |
 | `--ngram-min-match N` | tokens the end of the text must match before a copy is proposed, `4..64` | `12` |
 | `--prefill-cublas` | hand wide prefill GEMMs to cuBLAS: a large prefill speedup for a small perplexity cost, and it wants a larger `--prefill-chunk` to pay (see [performance](performance.md)). Inkling-2 (with `--prefill-math tc`): the loop controllers and router run as FP32 cuBLAS SGEMMs and each chunk's busiest experts (512 or more routed positions) as FP16 cuBLAS GEMMs on exactly decoded weights, and layers 20-23's other BF16-bank experts on the tensor-core kernels instead of per-expert cuBLAS calls; the result stays at the FP32-reordering noise floor, and `--prefill-math fp32` is unaffected (see [the Inkling-2 notes](maintainer/inkling2-model.md#cublas-prefill---prefill-cublas)) | off; **on** in an `sm_70` (V100) build, where the integer kernels are emulated ([tesla-v100.md](tesla-v100.md)) |
@@ -281,11 +281,10 @@ precise-coding profile use explicit sampling overrides.
 
 ## Speculative decoding
 
-Speculative decoding is disabled by default. Select MTP, the 35B-A3B DFlash or the Qwen3.8-27B
-DFlash2 backend with one to fifteen draft positions. Only one backend can be enabled per Engine, and
-Every backend uses the optimized proposal head: `--spec` implies it, and `--lm-head-draft` is still accepted but
-requires a selected backend. Both
-masked-draft backends may be combined with `--vision`:
+Speculative decoding is disabled by default. Select one backend per Engine. MTP, the
+35B-A3B DFlash and the Qwen3.8-27B DFlash2 backends support one to fifteen draft positions.
+These models use the optimized proposal head by default. DFlash and DFlash2 on these
+models also support `--vision`.
 
 ```bash
 ./build/apps/ninfer models/qwen3_6_35b_a3b.ninfer \
@@ -315,8 +314,50 @@ penalties, and prefix reuse. An artifact without the companion weights reports a
 component when selected. Vision, MTP and DFlash follow the same rule: their weights are required
 only when that component is enabled at startup.
 
-`--spec dspark` runs Inkling-2's DSpark block drafter (Inkling-2 artifacts only; the drafter ships in the
-artifact). `--draft-tokens` is optional, 1 through 7, default 7 on V100 (`sm_70`) builds and 3 elsewhere: the most drafts a
+Create a MiniCPM5 artifact with the official OpenBMB BF16 drafter from the repository root.
+
+```bash
+python3.11 -m tools.convert.add_dspark models/minicpm5-15b-a2.5b.ninfer \
+  models/MiniCPM5-15B-A2.5B-DSpark-openbmb-bf16.gguf models/minicpm5-dspark.ninfer
+```
+
+The official drafter shares the target output head and uses token 5 for masking.
+The adapted oneiron checkpoint supplies its own head and learned masks.
+Q8_0 and Q4_K_M GGUF inputs are expanded to BF16 during conversion, so they
+offer no device memory savings. Fixed drafting skips the confidence projection.
+
+For a MiniCPM5 artifact containing a `dspark` component, use greedy drafting with
+one to seven proposals. For example, the following command requests three proposals per
+round and verifies four columns including the anchor.
+
+```bash
+./build/apps/ninfer models/minicpm5-dspark.ninfer \
+  --prompt "Write a Python merge sort." --max-context 8192 --max-new 128 \
+  --spec dspark --draft-tokens 3 --temperature 0 --draft-min-p 0 --dspark-adaptive off
+```
+
+MiniCPM5 DSpark uses the full vocabulary head. For an optional second window,
+add `--adaptive-draft-tokens 1` to the command above. Keep `--dspark-adaptive off`
+and `--draft-min-p 0` to disable Inkling-2 controls. The smaller draft count
+must be positive and below the configured width. The selector collects four
+round timings per width and batch size, then estimates committed tokens per
+second from the recent acceptance rate. It runs a draft model at both widths.
+Zero disables the second window. On Volta the Q6 vocabulary projection can
+read one weight stream for the anchor and up to seven draft columns.
+
+Threshold stopping, `--dspark-window` and relaxed drafting are unsupported.
+With one active request the verifier uses decode arithmetic for projections and
+expert routing. On Volta, MiniCPM5 DSpark and standalone lookup share Q8 attention
+weights across up to four columns per tile. The packed top-16 expert kernels
+schedule nearby rows across drafts to reuse cached weights.
+On sm_70 with K8I4, graph replay at context capacity 2048 matched plain
+greedy for three and seven proposals on the short qualification prompts. With
+one proposal, a JSON completion diverged at token 100. Switching widths can
+also change greedy output and adds a second set of graphs. Drafting costs
+throughput. For other batch sizes, cache formats or context lengths, greedy choices
+may still differ. Omit `--spec` when exact agreement is required.
+
+On Inkling-2, `--spec dspark` runs the block drafter included in the artifact. `--draft-tokens` is optional, 1 through 7, default 7 on V100 (`sm_70`) builds and 3 elsewhere: the most drafts a
 round verifies.
 Greedy and sampled requests speculate. The output is the same as without it, token for token, including
 stop strings, the thinking budget's forced close and the context limit; a sampled request draws the
@@ -375,6 +416,24 @@ seven, both with the optimized proposal head. Draft counts of eight and above ad
 topology class on the 27B, which reserves about 64 MiB more per lane.
 
 ### N-gram copy drafting
+
+MiniCPM5 can copy from its prompt or committed output with the target model alone.
+Leave `--spec` unset and choose a window of 2 to 7 drafts. For example, use a
+prompt file containing source text and an instruction to edit it.
+
+```bash
+./build/apps/ninfer models/minicpm5-15b-a2.5b.ninfer \
+  --prompt "Return the following file verbatim. $(cat example.cpp)" \
+  --max-context 8192 --kv-dtype k8i4 --temperature 0 --ngram-draft-tokens 3
+```
+
+Use one execution lane. When a suffix matches at least `--ngram-min-match` tokens
+(default 12) and the source offers a full window plus two further tokens,
+the target verifies all drafts together. It emits the matching prefix and one
+target token. Short tails, misses, positive temperatures, penalties, constraints,
+log-probability requests and adapted rounds use ordinary decoding. Acceptance
+backoff raises the match requirement after unprofitable copies. Only committed
+tokens enter the lookup history.
 
 `--ngram-draft-tokens 15` (with `--spec dflash2`) adds copy rounds. Before each round the request's
 own text is searched for the last 12 or more tokens written (`--ngram-min-match`): the prompt, each

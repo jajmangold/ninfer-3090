@@ -18,6 +18,9 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
     if (architecture == "MuseGlimmerForCausalLM" && model_type == "muse_glimmer_text") {
         return Architecture::Glimmer;
     }
+    if (architecture == "MiniCPM5MoEForCausalLM" && model_type == "minicpm5_text") {
+        return Architecture::MiniCPM5;
+    }
     throw std::invalid_argument("unsupported architecture/config pair " +
                                 std::string(architecture) + "/" + std::string(model_type));
 }
@@ -34,6 +37,8 @@ std::string_view architecture_name(Architecture architecture) noexcept {
         return "deepseek41";
     case Architecture::Glimmer:
         return "MuseGlimmerForCausalLM";
+    case Architecture::MiniCPM5:
+        return "MiniCPM5MoEForCausalLM";
     }
     return {};
 }

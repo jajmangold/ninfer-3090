@@ -53,8 +53,9 @@ void append_bytes(std::vector<std::byte>& bytes, const Tensor& tensor) {
 std::vector<std::byte> local_bytes(qwen::detail::ProgramImpl& program, std::int32_t slot) {
     std::vector<std::byte> bytes;
     auto& cache = program.dflash->local;
-    for (std::uint32_t layer = 0; layer < cache.layer_count(); ++layer) {
-        const auto view = cache.layer_view(layer);
+    if (!cache) return bytes;
+    for (std::uint32_t layer = 0; layer < cache->layer_count(); ++layer) {
+        const auto view = cache->layer_view(layer);
         append_bytes(bytes, view.k.slice(3, slot, 1));
         append_bytes(bytes, view.v.slice(3, slot, 1));
     }
@@ -168,7 +169,7 @@ void run(const char* artifact, SpeculativeBackend backend) {
         }
     }
     execution::PrefillContext context{
-        {device, parameters, program.work, program.state_images->linear(), &*program.replay_records,
+        {device, parameters, program.work, &program.state_images->linear(), &*program.replay_records,
          program.io, program.prefill_hidden, program.prefill_chunk, program.proposal_head},
         program.decoder->text_kv.execution_view(program.text_kv_addresses->execution_row(*text)),
         {},

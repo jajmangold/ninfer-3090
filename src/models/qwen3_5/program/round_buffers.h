@@ -35,6 +35,8 @@ struct RoundStateSpec {
     // MTP: some batch width decodes without drafting (SpeculativeOptions::mtp_batch_drafts), so the
     // ordinary decode frame is allocated beside the MTP one.
     bool mtp_plain_rounds = false;
+    // A single MiniCPM5 lane can reuse the ordinary buffers for a copy window.
+    std::uint32_t lookup_width = 0;
 };
 
 inline constexpr std::uint32_t kScoreDecodeMaximumWidth = 16;
@@ -73,6 +75,7 @@ constexpr std::array<std::int32_t, kMaximumConcurrency> unselected_rows() {
 // Stable pinned/device transfer format for ordinary decode. The full fixed-size object is copied
 // once per round; only its exact-B prefixes are consumed by the model schedule.
 struct OrdinaryDecodeIngress {
+    std::int32_t lookup_width = 0;
     std::array<TokenId, kMaximumConcurrency> tokens{};
     std::array<std::int32_t, kMaximumConcurrency> cache_positions{};
     std::array<std::int32_t, kMaximumConcurrency> rope_positions{};
@@ -262,6 +265,7 @@ struct RoundStateLayout {
 };
 
 struct OrdinaryDecodeState {
+    Tensor lookup_width;
     DeviceSpan ingress;
     DeviceSpan egress;
     Tensor tokens;

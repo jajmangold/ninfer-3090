@@ -283,7 +283,20 @@ int main() {
                                        "--lookup-ngram", "5"});
                       }) && help.find("--lookup-ngram") == std::string::npos,
                       "CLI still accepts or advertises the removed --lookup-ngram");
-    // N-gram copy drafting: off by default, 15 is the only window, and it rides DFlash2.
+    for (const char* window : {"2", "7"}) {
+        const auto lookup = parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                   "--ngram-draft-tokens", window, "--kv-dtype", "k8i4"});
+        failures += check(lookup.speculative.backend == ninfer::SpeculativeBackend::None &&
+                              lookup.speculative.ngram_draft_tokens == std::stoul(window),
+                          "standalone lookup must not select a neural drafter");
+    }
+    for (const char* window : {"1", "8"}) {
+        failures += check(rejects([window] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                           "--ngram-draft-tokens", window});
+                          }),
+                          "invalid standalone lookup width");
+    }
     failures += check(route_defaults.speculative.ngram_draft_tokens == 0 &&
                           route_defaults.speculative.ngram_min_match == 12,
                       "n-gram copy drafting is on by default or its minimum match moved");
@@ -321,7 +334,13 @@ int main() {
     failures += check(help.find("--ngram-draft-tokens") != std::string::npos &&
                           help.find("--ngram-min-match") != std::string::npos,
                       "CLI help omits the n-gram copy controls");
-    // Adaptive draft window: off by default, 3 is the only narrow window, and it rides DFlash2 above it.
+    // Adaptive drafting is opt-in for MiniCPM5 DSpark and DFlash2.
+    const auto spark_pair = parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                   "--spec", "dspark", "--draft-tokens", "3", "--draft-min-p", "0",
+                                   "--dspark-adaptive", "off", "--adaptive-draft-tokens", "1"});
+    failures += check(spark_pair.speculative.adaptive_draft_tokens == 1 &&
+                          !spark_pair.speculative.dspark_adaptive,
+                      "MiniCPM5 DSpark narrow window lost");
     failures += check(route_defaults.speculative.adaptive_draft_tokens == 0,
                       "adaptive drafting is on by default");
     const ninfer::cli::Options adaptive =

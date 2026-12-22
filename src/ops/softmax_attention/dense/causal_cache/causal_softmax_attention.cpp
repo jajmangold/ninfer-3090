@@ -69,9 +69,10 @@ void require_causal_geometry(AttentionHeadGeometry geometry, const char* op) {
 
 void require_profile_storage(AttentionHeadGeometry geometry, KvCacheStorage storage,
                              const char* op) {
-    if (d128_profile(geometry) && storage != KvCacheStorage::BFloat16) {
+    if (d128_profile(geometry) && storage != KvCacheStorage::BFloat16 &&
+        storage != KvCacheStorage::Int8KeyInt4Value) {
         throw std::invalid_argument(std::string(op) +
-                                    ": the [128,32,2] profile supports only the BFloat16 KV cache");
+                                    ": the [128,32,2] profile supports only the BFloat16 and k8i4 KV caches");
     }
 }
 
@@ -230,7 +231,8 @@ std::uint32_t validate_batch_cache(const PagedKVBatchLayerView& cache, std::int3
 }
 
 bool supported_cache_storage(AttentionHeadGeometry geometry, KvCacheStorage storage) {
-    if (d128_profile(geometry)) return storage == KvCacheStorage::BFloat16;
+    if (d128_profile(geometry))
+        return storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Int8KeyInt4Value;
     try {
         (void)paged_kv_storage_layout(storage, kHeadDim);
     } catch (const std::invalid_argument&) { return false; }
@@ -482,16 +484,34 @@ bool volta_flash_packed_kv_enabled() {
     return enabled;
 }
 
+// The [128,32,2] arm (BF16/k8i4 storage) is on by default; NINFER_SM70_FLASH_D128=0
+// keeps the BF16-route kernels for it (the A/B switch for the route's numerics).
+bool volta_flash_d128_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_SM70_FLASH_D128");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
 bool volta_flash_route_possible(std::int32_t q_heads, std::int32_t width, std::int32_t batch_size,
                                 KvCacheStorage cache_storage) {
-    // The two geometries the launcher instantiates (geometry.cuh: CausalD256H24Kv4,
-    // CausalD256H16Kv2), by query heads.
-    const bool supported_geometry = q_heads == 24 || q_heads == 16;
+    // The geometries the launcher instantiates (causal_geometry.h: CausalD256H24Kv4,
+    // CausalD256H16Kv2, CausalD128H32Kv2), by query heads. The public entry points have
+    // already validated the geometry, so 32 heads is the D128 profile. The D128 arm
+    // additionally requires no sliding window, which this predicate cannot see; its
+    // callers check window.keys == 0.
+    const bool d256_geometry = q_heads == 24 || q_heads == 16;
+    const bool d128_geometry = q_heads == 32;
     const bool packed = cache_storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
                         cache_storage == KvCacheStorage::RotatedLloyd4KeyInt4Value;
-    const bool supported_storage = cache_storage == KvCacheStorage::Int8Group64 ||
-                                   (packed && volta_flash_packed_kv_enabled());
-    return supported_geometry && batch_size == 1 && supported_storage &&
+    const bool supported_storage =
+        (d256_geometry && (cache_storage == KvCacheStorage::Int8Group64 ||
+                           (packed && volta_flash_packed_kv_enabled()))) ||
+        (d128_geometry && volta_flash_d128_enabled() &&
+         (cache_storage == KvCacheStorage::BFloat16 ||
+          cache_storage == KvCacheStorage::Int8KeyInt4Value));
+    return (d256_geometry || d128_geometry) && batch_size == 1 && supported_storage &&
            width >= detail::kVoltaFlashMinimumWidth;
 }
 
@@ -506,20 +526,20 @@ struct VoltaFlashWorkspace {
 
 template <class Allocator>
 VoltaFlashWorkspace allocate_volta_flash_workspace(Allocator& workspace, std::int32_t q_heads,
+                                                   std::int32_t kv_heads, std::int32_t head_dim,
                                                    std::int32_t width,
                                                    CausalAttentionExecutionEnvelope envelope) {
-    const std::int32_t kv_heads = q_heads == 24 ? 4 : 2; // CausalD256H24Kv4 / CausalD256H16Kv2
-    const auto visible          = static_cast<std::int32_t>(envelope.max_visible_keys);
+    const auto visible = static_cast<std::int32_t>(envelope.max_visible_keys);
     const std::int32_t n_kv =
         ((visible + detail::kVoltaFlashKeyPad - 1) / detail::kVoltaFlashKeyPad) *
         detail::kVoltaFlashKeyPad;
     const std::int32_t tokens = std::min(width, detail::kVoltaFlashQBlockTokens);
     return {
-        workspace.alloc(DType::FP16, {kHeadDim, kv_heads, n_kv, 1}),
-        workspace.alloc(DType::FP16, {kHeadDim, kv_heads, n_kv, 1}),
+        workspace.alloc(DType::FP16, {head_dim, kv_heads, n_kv, 1}),
+        workspace.alloc(DType::FP16, {head_dim, kv_heads, n_kv, 1}),
         workspace.alloc(DType::FP16, {n_kv, tokens + detail::kVoltaFlashMaskRowPad, 1, 1}),
-        workspace.alloc(DType::FP32, {kHeadDim, q_heads, tokens, 1}),
-        workspace.alloc(DType::FP32, {kHeadDim, q_heads, tokens, 1}),
+        workspace.alloc(DType::FP32, {head_dim, q_heads, tokens, 1}),
+        workspace.alloc(DType::FP32, {head_dim, q_heads, tokens, 1}),
         workspace.alloc(DType::FP32,
                         {2,
                          static_cast<std::int32_t>(
@@ -709,7 +729,33 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
             "causal_softmax_attention workspace: invalid profile or interval");
     }
 
-    if (cache_storage == KvCacheStorage::BFloat16)
+#if defined(NINFER_SM70)
+    // [128,32,2] at width >= kVoltaFlashMinimumWidth runs the volta-flash route (single
+    // row, no sliding window); narrower widths keep the BF16 grouped partials. The flash
+    // staging is nondecreasing in width (its token count caps at the Q-block size), so
+    // the interval maximum is the larger of the two bounds.
+    if (d128_profile(geometry) && batch_size == 1 && window.keys == 0 &&
+        volta_flash_route_possible(q_heads, detail::kVoltaFlashMinimumWidth, batch_size,
+                                   cache_storage)) {
+        std::size_t bytes = 0;
+        if (min_width < detail::kVoltaFlashMinimumWidth) {
+            bytes = std::max(bytes,
+                             detail::bf16_kv_workspace_bytes(
+                                 q_heads, batch_size, min_width,
+                                 std::min(max_width, detail::kVoltaFlashMinimumWidth - 1),
+                                 envelope, execution.multiprocessor_count, 0));
+        }
+        if (max_width >= detail::kVoltaFlashMinimumWidth) {
+            WorkspaceLayoutBuilder layout;
+            (void)allocate_volta_flash_workspace(layout, q_heads, geometry.kv_heads,
+                                                 geometry.head_dim, max_width, envelope);
+            bytes = std::max(bytes, layout.peak_bytes(1));
+        }
+        return bytes;
+    }
+#endif
+    if (cache_storage == KvCacheStorage::BFloat16 ||
+        (d128_profile(geometry) && cache_storage == KvCacheStorage::Int8KeyInt4Value))
         return detail::bf16_kv_workspace_bytes(q_heads, batch_size, min_width, max_width, envelope,
                                                execution.multiprocessor_count,
                                                static_cast<int>(window.keys));
@@ -726,7 +772,8 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
         // causal_softmax_attention), so it is that call's whole workspace.
         if (volta_flash_route_possible(q_heads, width, batch_size, cache_storage)) {
             WorkspaceLayoutBuilder layout;
-            (void)allocate_volta_flash_workspace(layout, q_heads, width, envelope);
+            (void)allocate_volta_flash_workspace(layout, q_heads, geometry.kv_heads,
+                                                 geometry.head_dim, width, envelope);
             return layout.peak_bytes(1);
         }
 #endif
@@ -831,6 +878,38 @@ CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
         envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys) {
         throw std::invalid_argument("causal_softmax_attention launch shape: invalid profile");
     }
+#if defined(NINFER_SM70)
+    // [128,32,2] BF16/k8i4 at width >= kVoltaFlashMinimumWidth (single row, no sliding
+    // window) runs the volta-flash route: the BF16 route value with the flash bit set
+    // (bit 18, as on the D256 prompt route) plus, for k8i4, the quantized bit (bit 21).
+    if (d128_profile(geometry) && batch_size == 1 && window.keys == 0 &&
+        volta_flash_route_possible(geometry.query_heads, tokens, batch_size, cache_storage)) {
+#if defined(NINFER_SM8X_COMPAT)
+        constexpr std::uint32_t bf16_route = static_cast<std::uint32_t>(detail::CausalAttentionRoute::Bf16);
+#else
+        constexpr std::uint32_t bf16_route = 3U;
+#endif
+        std::uint32_t route = bf16_route | (1U << 18U);
+        if (cache_storage == KvCacheStorage::Int8KeyInt4Value) { route |= (1U << 21U); }
+        return {.route = route,
+                .kernel_nodes = detail::causal_attention_volta_flash_kernel_nodes(
+                    geometry.query_heads, true, tokens,
+                    static_cast<std::int32_t>(envelope.max_visible_keys))};
+    }
+#endif
+    // k8i4 on [128,32,2] runs the BF16 routes' kernels (append + tiled = 2 nodes; append +
+    // grouped + merge = 3), so its shape is the BF16 route with the quantized bit set.
+    if (d128_profile(geometry) && cache_storage == KvCacheStorage::Int8KeyInt4Value) {
+        const auto plan = detail::make_bf16_kv_causal_plan(
+            geometry.query_heads, tokens, batch_size, envelope, execution.multiprocessor_count,
+            static_cast<int>(window.keys));
+#if defined(NINFER_SM8X_COMPAT)
+        constexpr std::uint32_t bf16_route = static_cast<std::uint32_t>(detail::CausalAttentionRoute::Bf16);
+#else
+        constexpr std::uint32_t bf16_route = 3U; // CausalAttentionRoute::Bf16 (launch.h is SM8X-only)
+#endif
+        return {.route = bf16_route | (1U << 21U), .kernel_nodes = plan.grouped() ? 3U : 2U};
+    }
 #if defined(NINFER_SM8X_COMPAT)
     const detail::CausalAttentionRoute route = detail::causal_attention_resolve_route(
         geometry.query_heads, tokens, batch_size, cache_storage, envelope);
@@ -896,21 +975,19 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                              CausalAttentionWindow{}, cache, envelope, workspace, out, execution);
 }
 
-void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
-                              const Tensor& positions, const Tensor& valid_columns,
-                              const Tensor& kv_table_rows, AttentionHeadGeometry geometry,
-                              float scale, CausalAttentionWindow window,
-                              PagedKVBatchLayerView cache,
-                              CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
-                              Tensor& out, DeviceExecutionView execution) {
-    constexpr const char* op = "causal_softmax_attention";
+static void validate_append(const Tensor& q, const Tensor& k, const Tensor& v,
+                            const Tensor& positions, const Tensor& valid_columns,
+                            const Tensor& kv_table_rows, AttentionHeadGeometry geometry,
+                            float scale, CausalAttentionWindow window,
+                            const PagedKVBatchLayerView& cache, CausalAttentionExecutionEnvelope envelope,
+                            const Tensor& out, DeviceExecutionView execution, const char* op) {
     if (execution.multiprocessor_count <= 0) {
         throw std::invalid_argument(std::string(op) + ": SM count must be positive");
     }
     validate_batched_attention_tensors(q, positions, valid_columns, kv_table_rows, out, cache,
                                        geometry, envelope, scale, window, op);
     if (k.dtype != DType::BF16 || v.dtype != DType::BF16) {
-        throw std::invalid_argument("causal_softmax_attention: k/v must be BF16");
+        throw std::invalid_argument(std::string(op) + ": k/v must be BF16");
     }
     const std::int32_t width    = q.ne[2];
     const std::int32_t batch    = q.ne[3];
@@ -919,8 +996,63 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     require_shape(v, geometry.head_dim, kv_heads, width, batch, op, "v");
     require_contiguous_nonnull(k, op, "k");
     require_contiguous_nonnull(v, op, "v");
+}
 
-    if (cache.storage == KvCacheStorage::BFloat16) {
+#if defined(NINFER_SM70)
+void gated_attention_decode(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& gate,
+                            const Tensor& positions, const Tensor& valid_columns,
+                            const Tensor& kv_table_rows, float scale, PagedKVBatchLayerView cache,
+                            CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
+                            Tensor& out, DeviceExecutionView execution) {
+    constexpr const char* op = "gated_attention_decode";
+    validate_append(q, k, v, positions, valid_columns, kv_table_rows, {128, 32, 2}, scale, {},
+                    cache, envelope, out, execution, op);
+    if (q.ne[2] != 1 || q.ne[3] != 1 || cache.storage != KvCacheStorage::Int8KeyInt4Value ||
+        envelope.max_visible_keys > 8192 || gate.dtype != DType::BF16) {
+        throw std::invalid_argument("gated_attention_decode: unsupported operands");
+    }
+    require_shape(gate, 128, 32, 1, 1, op, "gate");
+    require_contiguous_nonnull(gate, op, "gate");
+    const auto g = reinterpret_cast<std::uintptr_t>(gate.data);
+    const auto o = reinterpret_cast<std::uintptr_t>(out.data);
+    if ((g > o ? g - o : o - g) < gate.bytes()) {
+        throw std::invalid_argument("gated_attention_decode: gate overlaps output");
+    }
+    detail::bf16_kv_gated_decode(q, k, v, gate, positions, valid_columns, kv_table_rows, scale,
+                                 cache, envelope, workspace, out, execution);
+}
+#endif
+
+void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                              const Tensor& positions, const Tensor& valid_columns,
+                              const Tensor& kv_table_rows, AttentionHeadGeometry geometry,
+                              float scale, CausalAttentionWindow window,
+                              PagedKVBatchLayerView cache,
+                              CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
+                              Tensor& out, DeviceExecutionView execution) {
+    constexpr const char* op = "causal_softmax_attention";
+    validate_append(q, k, v, positions, valid_columns, kv_table_rows, geometry, scale, window,
+                    cache, envelope, out, execution, op);
+    const std::int32_t width = q.ne[2], batch = q.ne[3];
+
+#if defined(NINFER_SM70)
+    // [128,32,2] BF16/k8i4 wider than the verify widths (single row, no sliding
+    // window) runs the FP16 tensor-core flash route instead of the BF16-route
+    // kernels, whose mma is a shuffle+FMA emulation on sm_70.
+    if (d128_profile(geometry) && batch == 1 && window.keys == 0 &&
+        volta_flash_route_possible(q.ne[1], width, batch, cache.storage)) {
+        auto scope                = workspace.scope();
+        VoltaFlashWorkspace staging = allocate_volta_flash_workspace(
+            workspace, q.ne[1], geometry.kv_heads, geometry.head_dim, width, envelope);
+        detail::causal_attention_volta_flash_launch(
+            q, k, v, positions, valid_columns, kv_table_rows, scale, cache, envelope,
+            detail::kVoltaFlashQBlockTokens, staging.k_gathered, staging.v_gathered, staging.mask,
+            staging.q_f32, staging.out_f32, staging.dst_meta, out, execution.stream);
+        return;
+    }
+#endif
+    if (cache.storage == KvCacheStorage::BFloat16 ||
+        (d128_profile(geometry) && cache.storage == KvCacheStorage::Int8KeyInt4Value)) {
         detail::bf16_kv_append_attention(q, k, v, positions, valid_columns, kv_table_rows, scale,
                                          window.keys, cache, envelope, workspace, out, execution);
         return;
@@ -934,8 +1066,8 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
 #if defined(NINFER_SM70)
     if (route == detail::CausalAttentionRoute::Prompt &&
         volta_flash_route_possible(q.ne[1], width, batch, cache.storage)) {
-        VoltaFlashWorkspace staging =
-            allocate_volta_flash_workspace(workspace, q.ne[1], width, envelope);
+        VoltaFlashWorkspace staging = allocate_volta_flash_workspace(
+            workspace, q.ne[1], geometry.kv_heads, geometry.head_dim, width, envelope);
         detail::causal_attention_volta_flash_launch(
             q, k, v, positions, valid_columns, kv_table_rows, scale, cache, envelope,
             detail::kVoltaFlashQBlockTokens, staging.k_gathered, staging.v_gathered, staging.mask,
@@ -1012,7 +1144,24 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
     }
     validate_attention_tensors(q, positions, out, geometry, cache, envelope, scale, window, op);
 
-    if (cache.storage == KvCacheStorage::BFloat16) {
+#if defined(NINFER_SM70)
+    // The cached form of the [128,32,2] flash arm above (single row, no window).
+    if (d128_profile(geometry) && window.keys == 0 &&
+        volta_flash_route_possible(q.ne[1], q.ne[2], 1, cache.storage)) {
+        auto scope                = workspace.scope();
+        VoltaFlashWorkspace staging = allocate_volta_flash_workspace(
+            workspace, q.ne[1], geometry.kv_heads, geometry.head_dim, q.ne[2], envelope);
+        Tensor table_rows; // null: the view's single table row
+        detail::causal_attention_volta_flash_launch(
+            q, Tensor{}, Tensor{}, positions, Tensor{}, table_rows, scale,
+            single_row_paged_kv_batch_view(cache), envelope, detail::kVoltaFlashQBlockTokens,
+            staging.k_gathered, staging.v_gathered, staging.mask, staging.q_f32, staging.out_f32,
+            staging.dst_meta, out, execution.stream);
+        return;
+    }
+#endif
+    if (cache.storage == KvCacheStorage::BFloat16 ||
+        (d128_profile(geometry) && cache.storage == KvCacheStorage::Int8KeyInt4Value)) {
         detail::bf16_kv_cached_attention(q, positions, scale, window.keys, cache, envelope,
                                          workspace, out, execution);
         return;
@@ -1026,8 +1175,8 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
 #if defined(NINFER_SM70)
     if (route == detail::CausalAttentionRoute::Prompt &&
         volta_flash_route_possible(q.ne[1], q.ne[2], 1, cache.storage)) {
-        VoltaFlashWorkspace staging =
-            allocate_volta_flash_workspace(workspace, q.ne[1], q.ne[2], envelope);
+        VoltaFlashWorkspace staging = allocate_volta_flash_workspace(
+            workspace, q.ne[1], geometry.kv_heads, geometry.head_dim, q.ne[2], envelope);
         Tensor table_rows; // null: the view's single table row
         detail::causal_attention_volta_flash_launch(
             q, Tensor{}, Tensor{}, positions, Tensor{}, table_rows, scale,

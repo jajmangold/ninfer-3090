@@ -21,6 +21,7 @@
 #include "ninfer/ops/context_kv_materialize.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
 #include "ninfer/ops/linear_topk.h"
+#include "ninfer/ops/minicpm_dspark.h"
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/linear_add.h"
@@ -207,7 +208,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     {
         const auto* draft =
             parameters.model.config().draft ? &*parameters.model.config().draft : nullptr;
-        if (plan.features.masked_draft()) {
+        if (plan.features.masked_draft() && draft->local_layer_count() != 0) {
             state_image_spec.dflash_local = qwen3_5::DFlashLocalStateSpec{
                 .layers   = draft->local_layer_count(),
                 .capacity = draft->sliding_window.value_or(0),
@@ -312,15 +313,20 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     }
 
     out.round = qwen3_5::begin_round_state_layout(
-        builder, qwen3_5::RoundStateSpec{.hidden         = dimension(config.hidden_size),
-                                         .output_rows    = dimension(config.vocab_size),
-                                         .batch_capacity = plan.max_concurrency,
-                                         .draft_window   = verify_drafts,
-                                         .backend        = plan.speculative_backend,
-                                         .causal_scoring = plan.causal_scoring,
+        builder, qwen3_5::RoundStateSpec{.hidden             = dimension(config.hidden_size),
+                                         .output_rows        = dimension(config.vocab_size),
+                                         .batch_capacity     = plan.max_concurrency,
+                                         .draft_window       = verify_drafts,
+                                         .backend            = plan.speculative_backend,
+                                         .causal_scoring     = plan.causal_scoring,
                                          .score_decode_width = plan.scoring_decode_window,
                                          .draft_context_rows = plan.draft_context_rows,
-                                         .mtp_plain_rounds   = mtp_plain_rounds(plan)});
+                                         .mtp_plain_rounds   = mtp_plain_rounds(plan),
+                                         .lookup_width =
+                                             plan.speculative_backend == SpeculativeBackend::None &&
+                                                     plan.ngram_draft_tokens
+                                                 ? plan.ngram_draft_tokens + 1U
+                                                 : 0U});
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
                    "step prefill hidden");
@@ -673,6 +679,15 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     }
 
     if (!plan.causal_scoring) {
+        if (plan.speculative_backend == SpeculativeBackend::None && plan.ngram_draft_tokens) {
+            const auto width = static_cast<std::int32_t>(plan.ngram_draft_tokens + 1);
+            WorkspaceLayoutBuilder lookup;
+            matrix(lookup, DType::BF16, dimension(config.hidden_size), width);
+            target_body(lookup, 1, width, qwen3_5::TextPhase::Verify, GdnWorkspacePath::Snapshot, 1,
+                        1, width, text_envelope);
+            linear_scratch(lookup, parameters.text.output_head, 1, 1);
+            out.ordinary_round = finish(lookup);
+        }
         for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
              ++batch) {
             WorkspaceLayoutBuilder ordinary;
@@ -796,6 +811,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 {
                     auto layer = layout.scope();
                     (void)workspace::dflash_context_layer(layout, config, *draft, tokens);
+                    if (draft->dspark) {
+                        for (const auto& block : parameters.draft->layers) {
+                            linear_scratch(layout, block.context_key, 1, tokens);
+                            linear_scratch(layout, block.context_value, 1, tokens);
+                        }
+                    }
                 }
                 return finish(layout);
             };
@@ -880,34 +901,48 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 {
                     auto attention = layout.scope();
                     (void)workspace::dflash_attention(layout, config, *draft, tokens);
-                    scratch(layout,
-                            std::max(ops::sliding_window_attention_workspace_capacity_bytes(
-                                         {dimension(draft->attention.head_dim),
-                                          dimension(draft->attention.num_attention_heads),
-                                          dimension(draft->attention.num_key_value_heads)},
-                                         dimension(draft->sliding_window.value_or(0)),
-                                         {0, plan.capacity}, width, width, batch),
-                                     ops::context_softmax_attention_workspace_capacity_bytes(
-                                         {dimension(draft->attention.head_dim),
-                                          dimension(draft->attention.num_attention_heads),
-                                          dimension(draft->attention.num_key_value_heads)},
-                                         {0, plan.capacity}, width, width, batch)));
+                    const ops::AttentionHeadGeometry geometry{
+                        dimension(draft->attention.head_dim),
+                        dimension(draft->attention.num_attention_heads),
+                        dimension(draft->attention.num_key_value_heads)};
+                    if (!draft->dspark) {
+                        scratch(layout, ops::sliding_window_attention_workspace_capacity_bytes(
+                                            geometry, dimension(draft->sliding_window.value_or(0)),
+                                            {0, plan.capacity}, width, width, batch));
+                    }
+                    scratch(layout, ops::context_softmax_attention_workspace_capacity_bytes(
+                                        geometry, {0, plan.capacity}, width, width, batch));
                     for (const auto& block : parameters.draft->layers) {
-                        add_scratch(layout, block.output, tokens, tokens, /*prefill=*/false);
+                        if (block.dspark) {
+                            linear_scratch(layout, block.dspark->query, tokens, tokens);
+                            linear_scratch(layout, block.dspark->key, tokens, tokens);
+                            linear_scratch(layout, block.dspark->value, tokens, tokens);
+                            linear_scratch(layout, block.output, tokens, tokens);
+                        } else {
+                            add_scratch(layout, block.output, tokens, tokens, /*prefill=*/false);
+                        }
                     }
                 }
                 {
                     auto mlp = layout.scope();
                     (void)workspace::dflash_mlp(layout, config, *draft, tokens);
+                    if (draft->dspark) {
+                        matrix(layout, DType::BF16, dimension(draft->intermediate_size), tokens);
+                        matrix(layout, DType::BF16, dimension(draft->intermediate_size), tokens);
+                    }
                     for (const auto& block : parameters.draft->layers) {
+                        if (block.dspark) {
+                            linear_scratch(layout, block.dspark->gate, tokens, tokens);
+                            linear_scratch(layout, block.dspark->up, tokens, tokens);
+                            linear_scratch(layout, block.mlp.down, tokens, tokens);
+                            continue;
+                        }
                         const auto& p = block.mlp.gate_up;
                         scratch(layout, execution::rotated_workspace_bytes(
                                             p.hadamard_signs, p.weight.k, tokens,
                                             ops::linear_swiglu_workspace_capacity_bytes(
                                                 p.weight.qtype, p.weight.n, p.weight.k, p.policy,
                                                 tokens, tokens)));
-                    }
-                    for (const auto& block : parameters.draft->layers) {
                         add_scratch(layout, block.mlp.down, tokens, tokens, /*prefill=*/false);
                     }
                 }
@@ -923,6 +958,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                        ? parameters.proposal->head
                                        : parameters.draft->output_head;
                 linear_scratch(layout, head, drafts * batch, drafts * batch);
+                if (draft->dspark) {
+                    scratch(layout, ops::minicpm_dspark_workspace_bytes(dimension(config.vocab_size), batch));
+                }
                 if (plan.proposal_head == ProposalHead::Optimized) {
                     context_rows_scratch(layout, drafts * batch);
                 }
@@ -936,7 +974,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 static_cast<std::int32_t>(max_verify_drafts(plan.round_shapes)) + 1;
             for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
                  ++batch) {
-                const std::size_t proposal = dflash_proposal_capacity(verify, batch);
+                const std::size_t proposal = dflash_proposal_capacity(draft->dspark ? drafts : verify, batch);
                 const std::size_t append   = dflash_context_capacity(append_width, batch, true);
                 out.dflash_round           = std::max({out.dflash_round, proposal, append});
                 for (const SpeculativeRoundShape& shape : plan.round_shapes) {
@@ -1178,7 +1216,18 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         }
         break;
     case SpeculativeBackend::DSpark:
-        throw std::invalid_argument("--spec dspark is Inkling-2's DSpark drafter");
+        if (!parameters.draft || !parameters.model.config().draft->dspark ||
+            !parameters.model.config().text.minicpm5) {
+            throw std::invalid_argument("DSpark requires a MiniCPM5 drafter on this route");
+        }
+        if (options.speculative.draft_tokens == 0 ||
+            options.speculative.draft_tokens > parameters.model.config().draft->dspark->block_size) {
+            throw std::invalid_argument("DSpark draft window exceeds the drafter block");
+        }
+        if (options.speculative.dspark_greedy_keep != 0 || options.speculative.dspark_lookup_match != 0) {
+            throw std::invalid_argument("MiniCPM5 DSpark does not support --speed fast");
+        }
+        break;
     case SpeculativeBackend::DFlash:
     case SpeculativeBackend::DFlash2:
         if (!parameters.draft || (options.speculative.backend == SpeculativeBackend::DFlash2) !=
@@ -1195,11 +1244,19 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         throw std::invalid_argument("n-gram minimum match must be in [4,64]");
     }
     if (options.speculative.ngram_draft_tokens != 0) {
-        // A copy round verifies a copy beside DFlash2's sparse verifier. Its window is bounded by
-        // the 16-column verification domain and may equal the drafter's own window (a copy family
-        // of its own, keyed by kind; batched rounds then propose straight into the frame).
-        if (options.speculative.backend != SpeculativeBackend::DFlash2) {
-            throw std::invalid_argument("n-gram copy drafting requires the DFlash2 backend");
+        if (options.speculative.backend == SpeculativeBackend::None) {
+            if (!parameters.model.config().text.minicpm5 || options.max_concurrency != 1 ||
+                options.purpose != EnginePurpose::Generation ||
+                options.speculative.ngram_draft_tokens < 2 ||
+                options.speculative.ngram_draft_tokens > 7 ||
+                options.max_context <= options.speculative.ngram_draft_tokens ||
+                options.kv_cache != KvCacheStorage::Int8KeyInt4Value ||
+                !options.kv_layers.empty() || options.max_context > 8192) {
+                throw std::invalid_argument("standalone lookup requires MiniCPM5 generation, one "
+                                            "lane, K8I4, max context <=8192 and 2..7 drafts");
+            }
+        } else if (options.speculative.backend != SpeculativeBackend::DFlash2) {
+            throw std::invalid_argument("n-gram copies require standalone MiniCPM5 or DFlash2");
         }
         if (options.speculative.ngram_draft_tokens > kDFlashDecodeMaximumDrafts ||
             options.speculative.ngram_draft_tokens < options.speculative.draft_tokens) {
@@ -1209,8 +1266,9 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
     if (options.speculative.adaptive_draft_tokens != 0) {
         // The narrow family is a second neural round, which only the masked draft backends run
         // with a window of their own; its window must sit below the configured one.
-        if (options.speculative.backend != SpeculativeBackend::DFlash2) {
-            throw std::invalid_argument("adaptive draft window requires the DFlash2 backend");
+        if (options.speculative.backend != SpeculativeBackend::DFlash2 &&
+            options.speculative.backend != SpeculativeBackend::DSpark) {
+            throw std::invalid_argument("adaptive draft window requires DFlash2 or DSpark");
         }
         if (options.speculative.adaptive_draft_tokens >= options.speculative.draft_tokens) {
             throw std::invalid_argument("adaptive draft window must be below draft_tokens");
@@ -1371,8 +1429,8 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         const std::uint64_t lora_variants = impl->parameters->lora != nullptr ? 2 : 1;
         if (impl->speculative_backend == SpeculativeBackend::None) {
             impl->graph_allowance_bytes =
-                checked_mul(12ULL * kMiB * lora_variants, impl->max_concurrency,
-                            "ordinary exact-b graph allowance");
+                checked_mul((12ULL * lora_variants + 12ULL * impl->ngram_draft_tokens) * kMiB,
+                            impl->max_concurrency, "ordinary exact-b graph allowance");
         } else if (impl->speculative_backend == SpeculativeBackend::Mtp) {
             const auto profiles =
                 mtp_graph_profiles(impl->capacity, impl->draft_window, target_attention);

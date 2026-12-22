@@ -120,6 +120,7 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "rk4v4") { return KvCacheStorage::RotatedLloyd4KeyInt4Value; }
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
+    if (text == "k8i4") { return KvCacheStorage::Int8KeyInt4Value; }
     throw std::invalid_argument("invalid kv-dtype: " + std::string(text));
 }
 
@@ -146,8 +147,8 @@ std::string usage_text(const char* argv0) {
            " <model.ninfer> (--prompt <text>|--messages <messages.json>)\n"
            "       [--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new N]\n"
            "       [--device N] [--devices N,M,...] [--stage-layers A,B,...]\n"
-           "       [--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|<per-layer INT8-family runs, e.g. rk4v4x12,int8x4>|fp16|fp32 (Inkling-2: fp16|fp32, or lossy opt-in global rings int8|rk8v4|rk4v4)] [--kv-value-means auto|off|FILE] [--dense-q8 head|all (lossy)] [--mxfp8-experts auto|on|off] [--no-split-attention] [--prefill-math tc|fp32] [--spec mtp|dflash|dflash2 --draft-tokens N | --spec dspark [--draft-tokens N] [--dspark-window N] [--draft-min-p P] [--dspark-adaptive on|off] | --spec dflash2 --draft-model DIR (Inkling-2)]\n"
-           "       [--ngram-draft-tokens 0|15] [--ngram-min-match N] [--adaptive-draft-tokens 0|N]\n"
+           "       [--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|k8i4|<per-layer INT8-family runs, e.g. rk4v4x12,int8x4>|fp16|fp32 (Inkling-2: fp16|fp32, or lossy opt-in global rings int8|rk8v4|rk4v4)] [--kv-value-means auto|off|FILE] [--dense-q8 head|all (lossy)] [--mxfp8-experts auto|on|off] [--no-split-attention] [--prefill-math tc|fp32] [--spec mtp|dflash|dflash2 --draft-tokens N | --spec dspark [--draft-tokens N] [--dspark-window N] [--draft-min-p P] [--dspark-adaptive on|off] | --spec dflash2 --draft-model DIR (Inkling-2)]\n"
+           "       [--ngram-draft-tokens 0|2..7|15] [--ngram-min-match N] [--adaptive-draft-tokens 0|N]\n"
            "       [--mtp-batch-drafts auto|off|N,N,...]\n"
            "       [--lm-head-draft] [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4]\n"
            "       [--gdn-state-fp16] [--mlp-a8-decode] [--verify-a8 | --no-verify-a8] [--no-prefill-a8]\n"
@@ -199,13 +200,16 @@ std::string usage_text(const char* argv0) {
            "scales, and on by default; --no-prefill-cublas turns it off. "
            "--no-prefill-cublas-projections keeps the attention and GDN input projections off that "
            "route.\n"
-           "--ngram-draft-tokens 15 adds n-gram copy drafting beside --spec dflash2: when the "
+           "MiniCPM5 DSpark uses greedy drafting. Pass --spec dspark --draft-tokens N (1..7) "
+           "--temperature 0 --draft-min-p 0 --dspark-adaptive off. Wider verification may change "
+           "greedy choices relative to plain decoding.\n"
+           "--ngram-draft-tokens 2..7 enables standalone MiniCPM5 lookup (one lane, K8I4, context <=8192). 15 adds n-gram copy drafting beside --spec dflash2: when the "
            "text being written already appeared in the request (a tool result, the prompt or the "
            "output so far), a round verifies up to 15 copied tokens instead of the draft model's "
            "proposal. Verification licenses every token, so a wrong copy costs speed, never "
            "output. 0 (the default) disables it; --ngram-min-match N (4..64, default 12) is how "
            "many tokens must match before a copy is proposed.\n"
-           "--adaptive-draft-tokens N (with --spec dflash2 and --draft-tokens above N; 3 suits the "
+           "--adaptive-draft-tokens N (with DFlash2 or MiniCPM5 DSpark and --draft-tokens above N; 3 suits the "
            "Qwen3.5 models, 7 beside 15 Muse Glimmer) captures a "
            "second, narrower draft window and runs it on rounds where recent acceptance is low, "
            "where the wide window wastes time on drafts that are rejected. It costs one more set of "

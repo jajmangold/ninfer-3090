@@ -180,6 +180,13 @@ These are the model defaults it sets:
 | `NINFER_SM70_VERIFY_PROMPT_ATTN=1` | 35B-A3B | Lets a DFlash or MTP verify of 6-16 columns take the FA2 prompt attention kernel at short contexts (its RTX 3090 limits, up to 288-1,024 keys) instead of the default small-T routes; the prompt kernel is emulated `mma.sync` on Volta: DFlash K7 structured JSON 293 instead of 319 tok/s |
 | `NINFER_SM70_Q6_35_STREAM=0` | 35B-A3B | Runs the Q6 output head of a 2-32-column call (an MTP3 verify) on the emulated `mma.sync` sliced-K kernels and the one-token call on the A16 GEMV, instead of the default streaming GEMV (int8-activation `dp4a` passes of eight under `--verify-a8`): 4.1 instead of 0.5 ms per MTP3 verify |
 
+For MiniCPM5 on Volta, set `NINFER_MOE_DP4A_D3=1` before startup to try int8
+activations in the single-token gate/up projection. Leave `NINFER_MOE_DP4A` and
+`NINFER_MOE_DP4A_D4` unset to keep the down projection on its default floating-point path.
+With 16 routed Q4 experts the router packs the input once per layer, sharing it with the Q8
+expert. The top-16 decode workspace reserves 4 KiB for this input even with the option off.
+Activation rounding can change greedy output. This option is off by default.
+
 One default comes from the build rather than the launcher: in an `sm_70` build `--prefill-cublas` is
 on, so the 27B's wide prefill GEMMs run on the tensor cores through cuBLAS instead of emulated integer
 kernels. For Inkling-2-Mini it moves the tensor-core prefill's loop controllers and router to cuBLAS

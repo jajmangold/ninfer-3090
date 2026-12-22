@@ -10,6 +10,9 @@
 #include "models/qwen3_5/execution/lora.h"
 #include "models/qwen3_5/execution/numeric_tripwire.h"
 #include "ninfer/ops/argmax.h"
+#include "ninfer/ops/minicpm_dspark.h"
+#include "ninfer/ops/residual_add.h"
+#include "ninfer/ops/silu_mul.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
 #include "ninfer/ops/context_kv_materialize.h"
 #include "ninfer/ops/rmsnorm_rope.h"
@@ -116,7 +119,7 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
             throw std::invalid_argument("DFlash context append inputs are invalid");
         }
         const bool replace_local_window =
-            batch == 1 && width > dimension(config.sliding_window.value_or(0));
+            config.sliding_window && batch == 1 && width > dimension(*config.sliding_window);
         if (replace_local_window && (envelope.min_count != static_cast<std::uint32_t>(width) ||
                                      envelope.max_count != static_cast<std::uint32_t>(width))) {
             throw std::invalid_argument(
@@ -206,9 +209,16 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
                     key_raw.view({dimension(config.attention.key_width()), layer_columns});
                 Tensor value_flat =
                     value.view({dimension(config.attention.key_width()), layer_columns});
-                ops::linear_pair(layer_context, weight.context_key.weight,
-                                 weight.context_value.weight, key_flat, value_flat,
-                                 state.execution.device.stream);
+                if (config.dspark) {
+                    project(layer_context, weight.context_key, key_flat, state.execution.work,
+                            state.execution.device.stream);
+                    project(layer_context, weight.context_value, value_flat, state.execution.work,
+                            state.execution.device.stream);
+                } else {
+                    ops::linear_pair(layer_context, weight.context_key.weight,
+                                     weight.context_value.weight, key_flat, value_flat,
+                                     state.execution.device.stream);
+                }
                 Tensor key = layer_roots.key.view({dimension(config.attention.head_dim),
                                                    dimension(config.attention.num_key_value_heads),
                                                    layer_columns});
@@ -430,13 +440,16 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& f
     } else {
         const auto& target         = state.execution.parameters.model.config().text;
         const auto& config         = *state.execution.parameters.model.config().draft;
-        const std::int32_t width   = static_cast<std::int32_t>(k) + 1;
+        // MiniCPM5 predicts from the anchor itself. DFlash discards the anchor row.
+        const std::int32_t offset  = config.dspark ? 0 : 1;
+        const std::int32_t width   = static_cast<std::int32_t>(k) + offset;
         const std::int32_t columns = width * batch_size;
         nvtx::ScopedRange proposal_range(nvtx::Name::DFlashProposal, nvtx::Category::DFlash,
                                          static_cast<std::uint64_t>(columns));
         Tensor anchors            = frame.anchors.slice(0, 0, batch_size);
         Tensor frontiers          = frame.execution_frontiers.slice(0, 0, batch_size);
-        Tensor valid_columns      = frame.target_valid_columns.slice(0, 0, batch_size);
+        Tensor valid_columns = (config.dspark ? frame.proposal_valid_columns
+                                              : frame.target_valid_columns).slice(0, 0, batch_size);
         Tensor state_destinations = frame.state_destination_slots.slice(0, 0, batch_size);
         Tensor full_rows          = frame.dflash_kv_table_rows.slice(0, 0, batch_size);
         Tensor ids                = frame.proposal_ids.slice(1, 0, batch_size);
@@ -452,6 +465,13 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& f
         embed_tokens(ids.view({columns}), state.execution.parameters.text.token_embedding,
                      residual,
                      state.execution.device.stream);
+
+        const auto& spark = state.execution.parameters.draft->dspark;
+        auto& work = state.execution.work;
+        const auto stream = state.execution.device.stream;
+        if (spark && spark->mask_embedding) {
+            ops::minicpm_dspark_mask(*spark->mask_embedding, width, residual, stream);
+        }
 
         for (int layer = 0; layer < dimension(config.num_hidden_layers); ++layer) {
             nvtx::ScopedRange layer_range(nvtx::Name::DFlashLayer, nvtx::Category::DFlash,
@@ -480,8 +500,14 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& f
                     query_raw.view({dimension(config.attention.query_width()), columns});
                 Tensor key_flat = key_raw.view({dimension(config.attention.key_width()), columns});
                 Tensor value_flat = value.view({dimension(config.attention.key_width()), columns});
-                ops::attn_input_proj(roots.hidden, weight.query_key_value.weight, query_flat,
-                                     key_flat, value_flat, state.execution.device.stream);
+                if (weight.dspark) {
+                    project(roots.hidden, weight.dspark->query, query_flat, work, stream);
+                    project(roots.hidden, weight.dspark->key, key_flat, work, stream);
+                    project(roots.hidden, weight.dspark->value, value_flat, work, stream);
+                } else {
+                    ops::attn_input_proj(roots.hidden, weight.query_key_value.weight, query_flat,
+                                         key_flat, value_flat, stream);
+                }
                 Tensor query =
                     roots.query.view({dimension(config.attention.head_dim),
                                       dimension(config.attention.num_attention_heads), columns});
@@ -529,9 +555,12 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& f
                         envelopes.full, state.execution.work, attention_batch,
                         state.execution.device.stream);
                 }
-                project_add(
-                    roots.attention.view({dimension(config.attention.query_width()), columns}),
-                    weight.output, residual, state.execution.work, state.execution.device.stream);
+                if (weight.dspark) {
+                    project(roots.attention, weight.output, roots.hidden, work, stream);
+                    ops::residual_add(roots.hidden, residual, stream);
+                } else {
+                    project_add(roots.attention, weight.output, residual, work, stream);
+                }
             }
             {
                 nvtx::ScopedRange mlp_range(nvtx::Name::DFlashMlp, nvtx::Category::PostMixer,
@@ -540,27 +569,31 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& f
                 auto roots = workspace::dflash_mlp(state.execution.work, target, config, columns);
                 ops::rmsnorm(residual, weight.post_attention_norm, config.rms_norm_eps, false,
                              roots.hidden, state.execution.device.stream);
-                project_swiglu(roots.hidden, weight.mlp.gate_up, roots.intermediate,
-                               state.execution.work, state.execution.device.stream);
-                project_add(roots.intermediate, weight.mlp.down, residual, state.execution.work,
-                            state.execution.device.stream);
+                if (weight.dspark) {
+                    const int intermediate = dimension(config.intermediate_size);
+                    auto gate = work.alloc(DType::BF16, {intermediate, columns});
+                    auto up   = work.alloc(DType::BF16, {intermediate, columns});
+                    project(roots.hidden, weight.dspark->gate, gate, work, stream);
+                    project(roots.hidden, weight.dspark->up, up, work, stream);
+                    ops::silu_mul(gate, up, roots.intermediate, stream);
+                    project(roots.intermediate, weight.mlp.down, roots.hidden, work, stream);
+                    ops::residual_add(roots.hidden, residual, stream);
+                } else {
+                    project_swiglu(roots.hidden, weight.mlp.gate_up, roots.intermediate, work, stream);
+                    project_add(roots.intermediate, weight.mlp.down, residual, work, stream);
+                }
             }
         }
 
-        Tensor packed =
-            state.execution.work.alloc(DType::BF16, {dimension(target.hidden_size),
-                                                     static_cast<std::int32_t>(k) * batch_size});
-        const std::size_t element_bytes = dtype_size(DType::BF16);
-        const std::size_t row_bytes     = static_cast<std::size_t>(dimension(target.hidden_size)) *
-                                      static_cast<std::size_t>(k) * element_bytes;
-        const std::size_t source_pitch =
-            static_cast<std::size_t>(dimension(target.hidden_size)) * width * element_bytes;
-        const auto* source =
-            static_cast<const std::byte*>(residual.data) +
-            static_cast<std::size_t>(dimension(target.hidden_size)) * element_bytes;
-        CUDA_CHECK(cudaMemcpy2DAsync(packed.data, row_bytes, source, source_pitch, row_bytes,
-                                     static_cast<std::size_t>(batch_size), cudaMemcpyDeviceToDevice,
-                                     state.execution.device.stream));
+        Tensor packed = residual;
+        if (offset) {
+            packed = work.alloc(DType::BF16, {dimension(target.hidden_size),
+                                               static_cast<std::int32_t>(k) * batch_size});
+            const auto bytes = dimension(target.hidden_size) * dtype_size(DType::BF16);
+            const auto* source = static_cast<const std::byte*>(residual.data) + bytes;
+            CUDA_CHECK(cudaMemcpy2DAsync(packed.data, bytes * k, source, bytes * width, bytes * k,
+                                         batch_size, cudaMemcpyDeviceToDevice, stream));
+        }
         Tensor proposal_hidden =
             state.execution.work.alloc(DType::BF16, {dimension(target.hidden_size),
                                                      static_cast<std::int32_t>(k) * batch_size});
@@ -573,9 +606,13 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& f
                 {dimension(target.vocab_size), static_cast<std::int32_t>(k) * batch_size});
             project(proposal_hidden, state.execution.parameters.draft->output_head, logits,
                     state.execution.work, state.execution.device.stream);
-            ops::argmax(logits, flat_drafts,
-                        dimension(state.execution.parameters.model.resources().public_token_count),
-                        state.execution.device.stream);
+            const int vocab = dimension(state.execution.parameters.model.resources().public_token_count);
+            if (spark) {
+                ops::minicpm_dspark_argmax(logits, anchors, spark->markov_w1, spark->markov_w2,
+                                           vocab, drafts, work, stream);
+            } else {
+                ops::argmax(logits, flat_drafts, vocab, stream);
+            }
         } else {
             if (!state.execution.parameters.proposal.has_value()) {
                 throw std::logic_error("optimized DFlash proposal head is unavailable");

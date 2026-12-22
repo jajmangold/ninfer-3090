@@ -9,6 +9,15 @@
 
 namespace ninfer::models {
 
+// A full-context masked drafter keeps its own paged KV history. DFlash2 keeps local state only.
+[[nodiscard]] constexpr bool has_full_draft_context(SpeculativeBackend backend) noexcept {
+    return backend == SpeculativeBackend::DFlash || backend == SpeculativeBackend::DSpark;
+}
+
+[[nodiscard]] constexpr bool is_masked_draft_backend(SpeculativeBackend backend) noexcept {
+    return has_full_draft_context(backend) || backend == SpeculativeBackend::DFlash2;
+}
+
 struct LoadOptions {
     EnginePurpose purpose          = EnginePurpose::Generation;
     bool vision                    = false;
@@ -68,7 +77,7 @@ struct LoadOptions {
         return speculative == SpeculativeBackend::DFlash2;
     }
 
-    [[nodiscard]] bool masked_draft() const noexcept { return dflash() || dflash2(); }
+    [[nodiscard]] bool masked_draft() const noexcept { return is_masked_draft_backend(speculative); }
 
     [[nodiscard]] bool proposal_enabled() const noexcept {
         return purpose == EnginePurpose::Generation && speculative != SpeculativeBackend::None &&
@@ -91,10 +100,6 @@ struct LoadOptions {
         return {};
     }
 };
-
-[[nodiscard]] constexpr bool is_masked_draft_backend(SpeculativeBackend backend) noexcept {
-    return backend == SpeculativeBackend::DFlash || backend == SpeculativeBackend::DFlash2;
-}
 
 [[nodiscard]] inline LoadOptions load_options(const EngineOptions& options) noexcept {
     return {.purpose        = options.purpose,

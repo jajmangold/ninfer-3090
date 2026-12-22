@@ -1024,6 +1024,11 @@ int main() {
                           kv_help.find("--ngram-min-match") != std::string::npos,
                       "serve help omits the n-gram copy controls");
     // Adaptive draft window: off unless asked, 3 beside DFlash2 K above it, carried into the Engine.
+    const auto spark_pair = parse({"ninfer-serve", "model.ninfer", "--spec", "dspark",
+                                   "--draft-tokens", "3", "--draft-min-p", "0",
+                                   "--dspark-adaptive", "off", "--adaptive-draft-tokens", "1"});
+    failures += check(make_engine_options(spark_pair).speculative.adaptive_draft_tokens == 1,
+                      "MiniCPM5 DSpark narrow window lost");
     const ServeOptions adaptive =
         parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "7",
                "--adaptive-draft-tokens", "3"});
@@ -1211,6 +1216,12 @@ int main() {
         failures += check(serve_rejects({"ninfer-serve", "model.ninfer", flag, "1048577"}, "out of range"),
                           "a MiB flag accepted a value above the planners' arithmetic domain");
     }
+    const auto lookup_engine =
+        make_engine_options(parse({"ninfer-serve", "model.ninfer", "--ngram-draft-tokens", "3",
+                                   "--max-concurrency", "1", "--kv-dtype", "k8i4"}));
+    failures += check(lookup_engine.speculative.ngram_draft_tokens == 3 &&
+                          lookup_engine.speculative.backend == ninfer::SpeculativeBackend::None,
+                      "standalone MiniCPM5 lookup options did not reach the engine");
     failures += check(serve_rejects({"ninfer-serve", "model.ninfer", "--ngram-draft-tokens", "15"},
                                     "--spec dflash2"),
                       "serve accepted n-gram copy drafting without a drafter");

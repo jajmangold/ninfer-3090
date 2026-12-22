@@ -159,7 +159,7 @@ const PagedKVCache* ProgramImpl::backend_kv_cache() const noexcept {
 
 std::uint32_t ProgramImpl::backend_kv_valid(const SequenceState& state) const noexcept {
     if (speculative_backend == SpeculativeBackend::Mtp) { return state.mtp_kv_valid; }
-    return speculative_backend == SpeculativeBackend::DFlash ? state.dflash_context_frontier : 0;
+    return has_full_draft_context(speculative_backend) ? state.dflash_context_frontier : 0;
 }
 
 void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& state, std::uint32_t main,

@@ -136,6 +136,15 @@ int test_cli_contract() {
         expect(parsed.output == qb::OutputFormat::Json && parsed.output_file == "report.json",
                "output settings");
 
+    const auto spark_pair = parse_for_test({"ninfer_bench", "--weights", "model.ninfer",
+                                            "--spec", "dspark", "--draft-tokens", "3",
+                                            "--adaptive-draft-tokens", "1"});
+    failures += expect(spark_pair.speculative.adaptive_draft_tokens == 1, "DSpark narrow window");
+    const auto lookup = parse_for_test({"ninfer_bench", "--weights", "model.ninfer",
+                                        "--ngram-draft-tokens", "3", "--kv-dtype", "k8i4"});
+    failures += expect(lookup.speculative.ngram_draft_tokens == 3 &&
+                           lookup.speculative.backend == ninfer::SpeculativeBackend::None,
+                       "standalone lookup options");
     const auto ngram =
         parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--spec", "dflash2",
                         "--draft-tokens", "7", "--ngram-draft-tokens", "15", "--ngram-min-match",
@@ -202,6 +211,10 @@ int test_cli_contract() {
     const qb::BenchOptions nvfp4 =
         parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--kv-dtype", "nvfp4"});
     failures += expect(nvfp4.kv_cache == ninfer::KvCacheStorage::Nvfp4Group16, "NVFP4 KV");
+    const qb::BenchOptions k8i4 =
+        parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--kv-dtype", "k8i4"});
+    failures += expect(k8i4.kv_cache == ninfer::KvCacheStorage::Int8KeyInt4Value, "K8I4 KV");
+    failures += expect_string(qb::kv_cache_name(k8i4.kv_cache), "k8i4", "K8I4 report name");
     const qb::BenchOptions k8v4 =
         parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--kv-dtype", "k8v4"});
     failures += expect(k8v4.kv_cache == ninfer::KvCacheStorage::Fp8KeyNvfp4Value, "K8V4 KV");

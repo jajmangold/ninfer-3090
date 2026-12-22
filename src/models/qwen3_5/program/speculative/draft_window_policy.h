@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <span>
 
-// Adaptive DFlash2 draft window: which of two captured round families (a low and a high draft
+// Adaptive DFlash2 or MiniCPM5 DSpark draft window: which of two captured round families (a low and a high draft
 // count) the next neural round runs.
 //
 // A captured graph executes all of its columns whatever the live extent, so a smaller extent saves
@@ -103,6 +103,8 @@ struct DraftWindowTuning {
     // 24.1/26.8/31.0 ms, which this value reproduces within 3% (K=3 against K=7: 0.90). Other batch
     // sizes were not measured; the online ratio replaces it once both families have run.
     double column_cost_fraction = 1.0 / 32.0;
+    // A backend with no calibrated cost prior samples both families first.
+    bool measure_first = false;
 };
 
 // Cost of a round at `window` relative to a round with no columns, by the two-point prior.
@@ -139,6 +141,11 @@ public:
                                        const RoundCostEstimate& high_cost) noexcept {
         if (!enabled()) { return high_; }
         if (lanes.empty()) { return current_; }
+        if (tuning_.measure_first && (high_cost.samples() < tuning_.minimum_cost_samples ||
+                                     low_cost.samples() < tuning_.minimum_cost_samples)) {
+            current_ = high_cost.samples() <= low_cost.samples() ? high_ : low_;
+            return current_;
+        }
         ++rounds_at_current_;
         if (switched_ && rounds_at_current_ < tuning_.minimum_dwell_rounds) { return current_; }
 

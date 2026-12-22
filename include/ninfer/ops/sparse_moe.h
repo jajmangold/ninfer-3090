@@ -10,12 +10,30 @@
 
 namespace ninfer::ops {
 
+/// Routing descriptor carried by SparseMoeWeights (set by the weight-preparation recipes in
+/// weight_input.h). The defaults are the Qwen3.5-MoE contract: 256 experts, softmax top-8 over the
+/// raw router logits, and a sigmoid-gated shared expert whose score is the router plane's last row.
+struct SparseMoeRouting {
+    std::int32_t experts        = 256;
+    std::int32_t top_k          = 8;
+    float routed_scale          = 1.0f;
+    bool sigmoid_routing        = false;
+    bool shared_gated           = true;
+};
+
 struct SparseMoeWeights {
     Weight router_shared_gate;
     Weight routed_gate_up;
     Weight routed_down;
     Weight shared_gate_up;
     Weight shared_down;
+    /// FP32 [experts] selection bias, read only when sigmoid_routing is set (empty otherwise).
+    Tensor router_bias;
+    std::int32_t experts        = 256;
+    std::int32_t top_k          = 8;
+    float routed_scale          = 1.0f;
+    bool sigmoid_routing        = false;
+    bool shared_gated           = true;
 };
 
 enum class SparseMoeEpilogue : std::uint8_t {
@@ -43,6 +61,8 @@ struct SparseMoeHints {
  */
 [[nodiscard]] std::size_t sparse_moe_workspace_capacity_bytes(QType routed_gate_up,
                                                               QType routed_down,
+                                                              std::int32_t top_k,
+                                                              std::int32_t experts,
                                                               std::int32_t min_tokens,
                                                               std::int32_t max_tokens);
 
@@ -85,5 +105,18 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
 void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilogue epilogue,
                 Tensor& destination, const SparseMoeHints& hints, WorkspaceArena& workspace,
                 DeviceExecutionView execution);
+
+/**
+ * Evaluate 1..8 independent columns with the same arithmetic as individual decode calls.
+ * Input and residual contracts are those of sparse_moe above. Size the arena with
+ * sparse_moe_decode_columns_workspace_bytes for the selected profile. The verifier
+ * needs decode rounding even when several candidate tokens are ready together.
+ */
+[[nodiscard]] std::size_t sparse_moe_decode_columns_workspace_bytes(
+    const SparseMoeWeights& weights, std::int32_t columns);
+
+void sparse_moe_decode_columns(const Tensor& x, const SparseMoeWeights& weights,
+                               Tensor& destination, const SparseMoeHints& hints,
+                               WorkspaceArena& workspace, DeviceExecutionView execution);
 
 } // namespace ninfer::ops

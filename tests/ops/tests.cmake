@@ -474,3 +474,7 @@ if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
       ENVIRONMENT "NINFER_STREAM_DP4A=1" SKIP_RETURN_CODE 77)
   endforeach()
 endif()
+
+ninfer_add_op_test(ninfer_minicpm_dspark_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_minicpm_dspark.cpp"
+  LIBRARIES ninfer_ops)

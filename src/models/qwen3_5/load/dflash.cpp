@@ -17,6 +17,18 @@ DraftWeights bind_draft(Bindings& b, const DraftConfig& config, const TextConfig
     out.final_norm      = b.direct(component + "/final_norm", {h});
     out.token_embedding = weights.token_embedding;
     out.output_head     = weights.output_head;
+    if (config.dspark) {
+        const auto rank = config.dspark->markov_rank;
+        auto& spark = out.dspark.emplace();
+        spark.markov_w1 = b.direct(component + "/markov_w1", {target.vocab_size, rank});
+        spark.markov_w2 = b.direct(component + "/markov_w2", {target.vocab_size, rank});
+        if (config.dspark->own_head) {
+            spark.mask_embedding = b.direct(component + "/mask_embedding",
+                                            {config.dspark->block_size - 1, h});
+            out.output_head = b.parameter(component + "/output_head", {target.vocab_size, h},
+                                          {component + "/final_hidden"});
+        }
+    }
     out.layers.reserve(config.num_hidden_layers);
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
         const auto p = component + "/layers/" + std::to_string(i) + "/";

@@ -144,6 +144,29 @@ void check_round_shapes() {
            "above batch two no copy takes the round");
 }
 
+void check_dspark_frame_views() {
+    constexpr std::uint32_t batch = 3;
+    ninfer::LayoutBuilder builder;
+    auto layout = qwen::begin_round_state_layout(
+        builder, qwen::RoundStateSpec{.hidden         = 64,
+                                      .output_rows    = 96,
+                                      .batch_capacity = batch,
+                                      .draft_window   = 7,
+                                      .backend        = ninfer::SpeculativeBackend::DSpark});
+    qwen::complete_round_state_layout(builder, layout);
+    HostBacking backing(builder.finish(256));
+    const qwen::RoundState round(backing.span, layout);
+    for (int k : {1, 3, 7}) {
+        const auto frame = round.dflash_decode->narrowed(k);
+        expect(same_shape(frame.proposal_ids, {k, batch}) &&
+                   same_shape(frame.proposal_positions, {k, batch}) &&
+                   same_shape(frame.draft_tokens, {k, batch}) &&
+                   same_shape(frame.verify_ids, {k + 1, batch}) &&
+                   same_shape(frame.verify_positions, {k + 1, batch}),
+               "DSpark proposes from the anchor and verifies the extra target column");
+    }
+}
+
 void check_dflash_frame_views() {
     constexpr std::uint32_t kBatch = 3;
     constexpr std::uint32_t kWide  = 15;
@@ -367,6 +390,7 @@ void check_replay_record_views() {
 int main() {
     try {
         check_round_shapes();
+        check_dspark_frame_views();
         check_dflash_frame_views();
         check_mtp_batch_windows();
         check_mtp_frame_views();

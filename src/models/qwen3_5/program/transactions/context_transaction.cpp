@@ -26,6 +26,7 @@ void ProgramImpl::enqueue_state_backup(ContextTransaction& tx) {
 
 void ProgramImpl::copy_local_for_context(ContextTransaction& tx, std::int32_t source,
                                          std::int32_t destination) {
+    if (!state_images->dflash_local()) { return; }
     tx.transfers.push_back(state_transfer_requirement(
         state_images->host_layout(), runtime::ContextTransferDirection::DeviceToDevice, true));
     start_context_transfer_timer(runtime::ContextResourceClass::State);

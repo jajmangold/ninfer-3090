@@ -54,12 +54,23 @@ void check_blas(cublasStatus_t status, const char* what) {
 // build, the op is called once per linear per chunk, and the process owns the device for its
 // lifetime. The stream is set per call because the handle is shared.
 cublasHandle_t handle_for_current_device() {
-    static constexpr int kMaxDevices = 8;
-    static cublasHandle_t handles[kMaxDevices]{};
-    int device = 0;
+    static cublasHandle_t* handles = nullptr;
+    static int            capacity = 0;
+    int                    device  = 0;
     CUDA_CHECK(cudaGetDevice(&device));
-    if (device < 0 || device >= kMaxDevices) {
-        throw std::runtime_error("cuBLAS prefill: device index out of range");
+    if (handles == nullptr || device >= capacity) {
+        int count = 0;
+        CUDA_CHECK(cudaGetDeviceCount(&count));
+        if (device < 0 || device >= count) {
+            throw std::runtime_error("cuBLAS prefill: device index out of range");
+        }
+        auto* grown = new cublasHandle_t[count]{};
+        if (handles != nullptr) {
+            std::copy(handles, handles + capacity, grown);
+            delete[] handles;
+        }
+        handles  = grown;
+        capacity = count;
     }
     if (!handles[device]) { check_blas(cublasCreate(&handles[device]), "cublasCreate"); }
     return handles[device];

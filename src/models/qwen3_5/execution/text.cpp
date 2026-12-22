@@ -64,6 +64,21 @@
 
 namespace ninfer::models::qwen3_5::execution {
 namespace {
+// The fixed-width MiniCPM5 verifier must choose the same arithmetic as B1 decode.
+// The normal wide projection and FFN policies can change activation quantization.
+bool decode_columns(const Parameters& parameters, bool lookup, int batch, int width) {
+    return batch == 1 && width > 1 &&
+           (lookup || (parameters.draft && parameters.draft->dspark.has_value()));
+}
+
+// These Volta Q8 projections preserve one-token arithmetic through eight columns.
+bool shared_decode_projection(const Weight& w, int width, int rows, int inputs) {
+#if defined(NINFER_SM70)
+    return width <= 8 && w.qtype == QType::Q8_G32_FP16 && w.n == rows && w.k == inputs;
+#else
+    return false;
+#endif
+}
 
 void copy_i32(const std::int32_t* source, Tensor& destination, cudaStream_t stream) {
     if (source == nullptr || destination.dtype != DType::I32 || !destination.is_contiguous() ||
@@ -728,7 +743,7 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
         glimmer_embedding_norm(x, stream);
         NullTap tap;
         run_layers(x, Phase::Verify, tap);
-        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer, hidden, stream);
+        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer && !config_.minicpm5, hidden, stream);
         project_logits(hidden, *lm_head_, config_, logits, work_, stream);
         if (tripwire_ != nullptr) {
             tripwire_->probe(hidden, tripwire_site(TripwireProbe::FinalHidden), stream);
@@ -793,8 +808,25 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         Tensor flat_hidden = hidden.view({dimension(config_.hidden_size), columns});
         Tensor flat_logits = logits.view({dimension(config_.vocab_size), columns});
         Tensor flat_tokens = target_tokens.view({columns});
-        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer, flat_hidden, stream);
-        project_logits(flat_hidden, *lm_head_, config_, flat_logits, work_, stream);
+        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer && !config_.minicpm5, flat_hidden, stream);
+        // The Volta Q6 streaming head shares decoded weights while preserving
+        // the lane reductions of the single-column projection.
+        bool split_head = decode_columns(parameters_, lookup_verification_, batch, width);
+#if defined(NINFER_SM70)
+        const auto& head = lm_head_->weight;
+        if (width <= 8 && head.qtype == QType::Q6_G64_FP16 && head.n == 130560 && head.k == 2048) {
+            split_head = false;
+        }
+#endif
+        if (split_head) {
+            for (int j = 0; j < width; ++j) {
+                Tensor output = flat_logits.slice(1, j, 1);
+                project_logits(flat_hidden.slice(1, j, 1), *lm_head_, config_, output, work_,
+                               stream);
+            }
+        } else {
+            project_logits(flat_hidden, *lm_head_, config_, flat_logits, work_, stream);
+        }
         if (tripwire_ != nullptr) {
             tripwire_->probe(flat_hidden, tripwire_site(TripwireProbe::FinalHidden), stream);
             tripwire_->probe(flat_logits, tripwire_site(TripwireProbe::FinalLogits), stream);
@@ -898,10 +930,13 @@ TextContext::AttentionInputs TextContext::attention_inputs(const BlockParameters
     Tensor h                     = projection.hidden;
     const Tensor& input_signs    = projection_signs(p.projection);
     const InputBasis input_basis = rotated(input_signs) ? InputBasis::Rotated : InputBasis::Primal;
+    // Block norms use unit offset (gain 1+w, the Qwen3.5 convention) except MiniCPM5, whose
+    // RMSNorm gain is the plain weight (HF MiniCPM5RMSNorm has no +1).
     if (input_basis == InputBasis::Rotated) {
-        ops::rmsnorm_hadamard(x, w.input_norm, config_.rms_norm_eps, true, input_signs, h, s);
+        ops::rmsnorm_hadamard(x, w.input_norm, config_.rms_norm_eps, !config_.minicpm5, input_signs,
+                              h, s);
     } else {
-        ops::rmsnorm(x, w.input_norm, config_.rms_norm_eps, true, h, s);
+        ops::rmsnorm(x, w.input_norm, config_.rms_norm_eps, !config_.minicpm5, h, s);
     }
 
     Tensor q         = projection.query.view({dimension(config_.attention->head_dim),
@@ -916,7 +951,18 @@ TextContext::AttentionInputs TextContext::attention_inputs(const BlockParameters
     Tensor gate_flat = gate.view({dimension(config_.attention->query_width()), T});
     Tensor k_flat    = k.view({dimension(config_.attention->key_width()), T});
     Tensor v_flat    = v.view({dimension(config_.attention->key_width()), T});
-    attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, work_, s, input_basis, prefill);
+    const auto* single = std::get_if<LinearParameters>(&p.projection);
+    if (!prefill && decode_columns(parameters_, lookup_verification_, active_sequence_batch_, T) &&
+        !(single && shared_decode_projection(single->weight, T, 8704, 2048))) {
+        for (int j = 0; j < T; ++j) {
+            Tensor qj = q_flat.slice(1, j, 1), gj = gate_flat.slice(1, j, 1);
+            Tensor kj = k_flat.slice(1, j, 1), vj = v_flat.slice(1, j, 1);
+            attention_projection(h.slice(1, j, 1), p, qj, gj, kj, vj, work_, s, input_basis, false);
+        }
+    } else {
+        attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, work_, s, input_basis,
+                             prefill);
+    }
     if (const LoraBlock* lora = lora_block()) {
         std::array<Tensor, 4> outputs{q_flat, gate_flat, k_flat, v_flat};
         apply_lora_site(lora->attention_input, h, outputs, lora_columns(T), work_, s);
@@ -931,6 +977,12 @@ TextContext::AttentionInputs TextContext::attention_inputs(const BlockParameters
     const Tensor& rope_positions =
         active_rope_positions_ != nullptr ? *active_rope_positions_ : io_.rope_pos;
     Tensor rope_for_op = active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
+    if (config_.minicpm5) {
+        // MiniCPM5 has no QK norm: rotate the raw projections in place (HF applies RoPE to q/k
+        // directly); the gated-attention epilogue runs in attention_output as for Qwen3.5.
+        text_rope(rope_for_op, *config_.rope_parameters, q, k, ctx_.execution_view());
+        return {.gate = gate, .value = v, .query = q, .key = k, .attention = results.attention};
+    }
     if (config_.glimmer) {
         // Weightless query/key norms; the query's 3.87 is in attention_scale(). Only sliding layers rotate,
         // the whole head, at the text positions (Glimmer has no Vision, so they are one plane of T).
@@ -953,11 +1005,15 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     const AttentionInputs inputs = attention_inputs(w, x, ph == Phase::Prefill, fidx);
     Tensor a = inputs.attention.view({dimension(config_.attention->head_dim),
                                       dimension(config_.attention->num_attention_heads), T});
-    attention_core(fidx, inputs.query, inputs.key, inputs.value, a);
-    attention_output(w, inputs.gate, a, x, ph, inputs.output);
+    const auto& projection = std::get<AttentionParameters>(w.mixer).output;
+    const Tensor* gate = config_.minicpm5 && !rotated(projection.hadamard_signs)
+                             ? &inputs.gate : nullptr;
+    const bool gated = attention_core(fidx, inputs.query, inputs.key, inputs.value, a, gate);
+    attention_output(w, gated ? Tensor{} : inputs.gate, a, x, ph, inputs.output);
 }
 
-void TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tensor a) {
+bool TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tensor a,
+                                 const Tensor* gate) {
     const int T = qn.ne[2];
     if (active_causal_attention_envelope_ == nullptr) {
         throw std::logic_error("Text GQA execution envelope is not set");
@@ -972,12 +1028,14 @@ void TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tenso
     const ValueCentring* centring = parameters_.value_centring.get();
     const bool centred            = centring != nullptr && centring->centres(layer);
     if (centred) { centre_values(*centring, layer, v, ctx_.stream); }
-    attention_core_cached(fidx, qn, kn, v, a, T);
+    // Centring must be undone before gating.
+    const bool gated = attention_core_cached(fidx, qn, kn, v, a, T, centred ? nullptr : gate);
     if (centred) { restore_output(*centring, layer, a, ctx_.stream); }
+    return gated;
 }
 
-void TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v, Tensor a,
-                                        int T) {
+bool TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v, Tensor a,
+                                        int T, const Tensor* gate) {
     const Tensor& cache_positions =
         active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
     const Tensor& kv_table_rows =
@@ -1001,13 +1059,50 @@ void TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v
                                         active_sequence_batch_});
         Tensor position_batch = cache_positions.view({width, active_sequence_batch_});
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+        const auto cache = batch_text_kv_->batch_layer_view(fidx);
+#if defined(NINFER_SM70)
+        if (lookup_verification_ && width > 4) {
+            // Above 64 query rows the grouped plan splits the CTA budget over
+            // multiple tiles and changes the KV partition. Full lookup windows
+            // have no padding, so process at most four consecutive queries at once.
+            for (int j = 0; j < width; j += 4) {
+                const int n   = std::min(4, width - j);
+                auto out      = a.slice(2, j, n);
+                auto envelope = *active_causal_attention_envelope_;
+                if (envelope.max_visible_keys - envelope.min_visible_keys + 1 ==
+                    static_cast<unsigned>(width)) {
+                    envelope.min_visible_keys += j;
+                    envelope.max_visible_keys = envelope.min_visible_keys + n - 1;
+                }
+                ops::causal_softmax_attention(
+                    qn.slice(2, j, n), kn.slice(2, j, n), v.slice(2, j, n),
+                    position_batch.slice(0, j, n).view({n}), Tensor{}, kv_table_rows,
+                    {dimension(config_.attention->head_dim),
+                     dimension(config_.attention->num_attention_heads),
+                     dimension(config_.attention->num_key_value_heads)},
+                    attention_scale(), ops::CausalAttentionWindow{attention_window(fidx)}, cache,
+                    envelope, work_, out, ctx_.execution_view());
+            }
+            return false;
+        }
+        if (gate && T == 1 && cache.storage == KvCacheStorage::Int8KeyInt4Value &&
+            active_causal_attention_envelope_->max_visible_keys <= 8192) {
+            ops::gated_attention_decode(q_batch, k_batch, v_batch, *gate, position_batch, valid,
+                                        kv_table_rows, attention_scale(), cache,
+                                        *active_causal_attention_envelope_, work_, a_batch,
+                                        ctx_.execution_view());
+            return true;
+        }
+#else
+        (void)gate;
+#endif
         ops::causal_softmax_attention(
             q_batch, k_batch, v_batch, position_batch, valid, kv_table_rows,
             {dimension(config_.attention->head_dim),
              dimension(config_.attention->num_attention_heads),
              dimension(config_.attention->num_key_value_heads)},
             attention_scale(), ops::CausalAttentionWindow{attention_window(fidx)},
-            batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_,
+            cache, *active_causal_attention_envelope_, work_,
             a_batch, ctx_.execution_view());
     } else {
         ops::causal_softmax_attention(
@@ -1019,6 +1114,7 @@ void TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v
             batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_, a,
             ctx_.execution_view());
     }
+    return false;
 }
 
 void TextContext::attention_output(const BlockParameters& w, Tensor gate, Tensor a, Tensor& x,
@@ -1046,8 +1142,17 @@ void TextContext::attention_output(const BlockParameters& w, Tensor gate, Tensor
         ops::sigmoid_mul_hadamard(gate, a, p.output.hadamard_signs, gated, s);
         project_add(gated, p.output, x, work_, s, InputBasis::Rotated, ph == Phase::Prefill);
     } else {
-        ops::sigmoid_mul(gate, a, s);
-        project_add(gated, p.output, x, work_, s, InputBasis::Primal, ph == Phase::Prefill);
+        if (gate.data) { ops::sigmoid_mul(gate, a, s); }
+        if (ph == Phase::Verify &&
+            decode_columns(parameters_, lookup_verification_, active_sequence_batch_, T) &&
+            !shared_decode_projection(p.output.weight, T, 2048, 4096)) {
+            for (int j = 0; j < T; ++j) {
+                Tensor residual = x.slice(1, j, 1);
+                project_add(gated.slice(1, j, 1), p.output, residual, work_, s);
+            }
+        } else {
+            project_add(gated, p.output, x, work_, s, InputBasis::Primal, ph == Phase::Prefill);
+        }
     }
     if (const LoraBlock* lora = lora_block()) {
         std::array<Tensor, 1> residual{x};
@@ -1362,6 +1467,25 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
         glimmer_mlp_tail(weights, x, phase);
         return;
     }
+    if (phase == Phase::Verify &&
+        decode_columns(parameters_, lookup_verification_, active_sequence_batch_, x.ne[1])) {
+        if (const auto* moe = std::get_if<ops::SparseMoeWeights>(&weights.ffn);
+            moe && !lora_block()) {
+            Tensor h = workspace::post_mixer_hidden(work_, config_, x.ne[1]);
+            ops::rmsnorm(x, weights.post_attention_norm, config_.rms_norm_eps, false, h,
+                         ctx_.stream);
+            WorkspaceArena scratch(
+                work_.alloc_bytes(ops::sparse_moe_decode_columns_workspace_bytes(*moe, x.ne[1])));
+            ops::sparse_moe_decode_columns(h, *moe, x, hints, scratch, ctx_.execution_view());
+            return;
+        }
+        for (int j = 0; j < x.ne[1]; ++j) {
+            auto scope    = work_.scope();
+            Tensor column = x.slice(1, j, 1);
+            mlp_tail(weights, column, phase, hints);
+        }
+        return;
+    }
     Tensor h = workspace::post_mixer_hidden(work_, config_, x.ne[1]);
     if (const LoraBlock* lora = lora_block()) {
         const ops::LoraColumns columns = lora_columns(x.ne[1]);
@@ -1369,11 +1493,12 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
             const auto& dense = std::get<DenseParameters>(weights.ffn);
             InputBasis basis  = InputBasis::Primal;
             if (const Tensor* signs = ffn_input_signs(weights.ffn)) {
-                ops::rmsnorm_hadamard(x, weights.post_attention_norm, config_.rms_norm_eps, true,
-                                      *signs, h, ctx_.stream);
+                ops::rmsnorm_hadamard(x, weights.post_attention_norm, config_.rms_norm_eps,
+                                      !config_.minicpm5, *signs, h, ctx_.stream);
                 basis = InputBasis::Rotated;
             } else {
-                ops::rmsnorm(x, weights.post_attention_norm, config_.rms_norm_eps, true, h, ctx_.stream);
+                ops::rmsnorm(x, weights.post_attention_norm, config_.rms_norm_eps, !config_.minicpm5, h,
+                             ctx_.stream);
             }
             lora_ffn(h, dense, *lora, columns, x, work_, ctx_.stream, basis, phase == Phase::Verify,
                      phase == Phase::Prefill);
@@ -1381,13 +1506,13 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
         }
     }
     if (const Tensor* signs = ffn_input_signs(weights.ffn)) {
-        ops::rmsnorm_hadamard(x, weights.post_attention_norm, config_.rms_norm_eps, true, *signs, h,
-                              ctx_.stream);
+        ops::rmsnorm_hadamard(x, weights.post_attention_norm, config_.rms_norm_eps, !config_.minicpm5,
+                              *signs, h, ctx_.stream);
         ffn(h, weights.ffn, x, hints, work_, ctx_.execution_view(), false, phase == Phase::Verify,
             InputBasis::Rotated, phase == Phase::Prefill);
         return;
     }
-    ops::rmsnorm(x, weights.post_attention_norm, config_.rms_norm_eps, true, h, ctx_.stream);
+    ops::rmsnorm(x, weights.post_attention_norm, config_.rms_norm_eps, !config_.minicpm5, h, ctx_.stream);
     ffn(h, weights.ffn, x, hints, work_, ctx_.execution_view(), false, phase == Phase::Verify,
         InputBasis::Primal, phase == Phase::Prefill);
     if (const LoraBlock* lora = lora_block()) {
@@ -1972,7 +2097,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             Tensor xf = prefill_hidden_.data != nullptr
                             ? matrix_window(prefill_hidden_, len)
                             : work_.alloc(DType::BF16, {dimension(config_.hidden_size), len});
-            ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer, xf, s);
+            ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer && !config_.minicpm5, xf, s);
 
             if (is_last) { sample_prompt_end(xf.slice(1, len - 1, 1), base_i + T); }
 
@@ -2406,7 +2531,7 @@ TextContext::prefill_batch(std::span<const PrefillBatchMember> members) {
             // The MTP draft steps offset their positions by io_.rope_delta: this member's own.
             ops::set_i32_scalar(card.io_.rope_delta, card.rope_delta_, s);
             Tensor xf         = matrix_window(card.prefill_hidden_, length);
-            ops::rmsnorm(binding.x, *card.final_norm_, card.config_.rms_norm_eps, !card.config_.glimmer, xf, s);
+            ops::rmsnorm(binding.x, *card.final_norm_, card.config_.rms_norm_eps, !card.config_.glimmer && !card.config_.minicpm5, xf, s);
             if (member.finalize_at_end) { card.sample_prompt_end(xf.slice(1, length - 1, 1), base + length); }
             const bool mtp = card.mtp_enabled() && card.io_.mtp.has_value();
             if (mtp) {

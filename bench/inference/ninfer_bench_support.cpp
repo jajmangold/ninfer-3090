@@ -87,8 +87,9 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "rk8v4") { return KvCacheStorage::RotatedInt8KeyInt4ValueGroup64; }
     if (text == "rk4v4") { return KvCacheStorage::RotatedLloyd4KeyInt4Value; }
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
+    if (text == "k8i4") { return KvCacheStorage::Int8KeyInt4Value; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
-    throw std::invalid_argument("--kv-dtype must be bf16, int8, fp8, rk8v4, rk4v4, nvfp4, or k8v4");
+    throw std::invalid_argument("--kv-dtype must be bf16, int8, fp8, rk8v4, rk4v4, k8i4, nvfp4, or k8v4");
 }
 
 std::vector<int> parse_int_list(std::string_view value, const char* label) {
@@ -445,14 +446,14 @@ std::string usage_text(std::string_view program) {
         << "  --max-ctx <tokens>          override auto-sized context capacity\n"
         << "  --prefill-chunk <tokens>    multiple of " << kPrefillChunkAlignment
         << " (default: " << kDefaultPrefillChunk << ")\n"
-        << "  --kv-dtype <bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4>  KV cache storage (default: bf16)\n"
-        << "  --spec <mtp|dflash|dflash2> speculative backend (default: none)\n"
-        << "  --draft-tokens <n>         MTP, DFlash, DFlash2: 1..15\n"
+        << "  --kv-dtype <bf16|int8|fp8|rk8v4|rk4v4|k8i4|nvfp4|k8v4>  KV cache storage (default: bf16)\n"
+        << "  --spec <mtp|dflash|dflash2|dspark> speculative backend (default: none)\n"
+        << "  --draft-tokens <n>         MTP, DFlash, DFlash2: 1..15, DSpark: 1..7\n"
         << "  --lm-head-draft             use the optimized proposal head; requires a speculative "
            "backend\n"
-        << "  --ngram-draft-tokens <0|15> n-gram copy drafting beside DFlash2 (default: 0, off)\n"
+        << "  --ngram-draft-tokens <0|2..7|15> MiniCPM5 lookup or DFlash2 copy (default: 0, off)\n"
         << "  --ngram-min-match <n>       tokens a copy must match first, 4..64 (default: 12)\n"
-        << "  --adaptive-draft-tokens <0|N> adaptive DFlash2 draft window (default: 0, off)\n"
+        << "  --adaptive-draft-tokens <0|N> adaptive DFlash2 or MiniCPM5 DSpark window (default: 0, off)\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"
         << "  --no-cuda-graph             use eager decode\n"
         << "  --no-prefill-a8             full prefill tiles keep their A16 routes\n"
@@ -1385,6 +1386,8 @@ std::string kv_cache_name(KvCacheStorage storage) {
         return "rk4v4";
     case KvCacheStorage::Nvfp4Group16:
         return "nvfp4";
+    case KvCacheStorage::Int8KeyInt4Value:
+        return "k8i4";
     case KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
     }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/load_options.h"
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/program/program.h"
 #include "models/qwen3_5/program/round_buffers.h"
@@ -81,10 +82,22 @@ struct ContractAccess {
     }
 };
 
+// The anchor provides DSpark's first prediction. At the context boundary keep its
+// position valid even when only a target bonus token remains.
+[[nodiscard]] inline std::int32_t proposal_columns(SpeculativeBackend backend,
+                                                   std::uint32_t draft_window,
+                                                   std::uint32_t verify_drafts,
+                                                   std::uint32_t remaining) noexcept {
+    const auto drafts = std::min(draft_window, verify_drafts);
+    return static_cast<std::int32_t>(backend == SpeculativeBackend::DSpark
+                                         ? std::min(drafts, remaining)
+                                         : drafts + 1U);
+}
+
 [[nodiscard]] inline std::uint32_t backend_frontier_at(SpeculativeBackend backend,
                                                        std::uint32_t main_frontier) noexcept {
     if (backend == SpeculativeBackend::Mtp) { return main_frontier == 0 ? 0U : main_frontier - 1U; }
-    return backend == SpeculativeBackend::DFlash ? main_frontier : 0U;
+    return has_full_draft_context(backend) ? main_frontier : 0U;
 }
 
 } // namespace ninfer::models::qwen3_5::detail

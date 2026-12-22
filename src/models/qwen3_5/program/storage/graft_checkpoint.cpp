@@ -234,7 +234,7 @@ CheckpointHandle ProgramImpl::install_external_checkpoint(const PromptGraft& gra
     // the target's, full DFlash context features end with it, other backends keep none.
     const std::uint32_t backend_frontier =
         speculative_backend == SpeculativeBackend::Mtp      ? slots - 1U
-        : speculative_backend == SpeculativeBackend::DFlash ? slots
+        : has_full_draft_context(speculative_backend) ? slots
                                                             : 0U;
     const auto handle = reserve_checkpoint();
     if (!handle) { throw std::runtime_error("no checkpoint descriptor for graft '" + graft.name + "'"); }

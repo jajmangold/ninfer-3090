@@ -366,7 +366,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     for (const SpeculativeRoundShape& shape : plan.round_shapes) {
         round_families.push_back(SpeculativeRoundFamily{.shape = shape});
     }
-    draft_window_selector = DraftWindowSelector(adaptive_draft_tokens, draft_window);
+    DraftWindowTuning tuning;
+    if (speculative_backend == SpeculativeBackend::DSpark) {
+        // Avoid importing DFlash2 timing assumptions into MiniCPM5. The
+        // measurements are shared across requests at the same batch size.
+        tuning.measure_first = true;
+        tuning.minimum_cost_samples = 4;
+    }
+    draft_window_selector = DraftWindowSelector(adaptive_draft_tokens, draft_window, tuning);
     if (parameters.text.split_execution()) {
         stage_runtime = make_stage_runtime(device, parameters, *state_images, plan);
         if (replay_records) {
@@ -377,9 +384,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         }
     }
     if (plan.persistent.dflash) {
-        auto* local = state_images->dflash_local();
-        if (!local) { throw std::logic_error("DFlash StateImage has no local state"); }
-        dflash.emplace(backing, *plan.persistent.dflash, *local);
+        dflash.emplace(backing, *plan.persistent.dflash, state_images->dflash_local());
     }
     std::size_t host_bytes = plan.context_cache.host_capacity_bytes.value();
     std::vector<HostKVPageLayout> layouts{

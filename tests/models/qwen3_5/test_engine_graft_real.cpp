@@ -263,7 +263,7 @@ Captured capture(const char* artifact, std::optional<std::vector<TokenId>> refer
     const auto view = program.decoder->text_kv.execution_view(
         program.text_kv_addresses->execution_row(*text_address));
     execution::PrefillContext context{
-        {device, parameters, program.work, program.state_images->linear(),
+        {device, parameters, program.work, &program.state_images->linear(),
          program.replay_records ? &*program.replay_records : nullptr, program.io,
          program.prefill_hidden, program.prefill_chunk, program.proposal_head},
         view,
@@ -418,7 +418,7 @@ void quantized_append_agreement(const char* artifact, const Captured& captured,
     const auto append_view =
         program.decoder->text_kv.execution_view(addresses.execution_row(*appended));
     execution::PrefillContext context{
-        {device, parameters, program.work, program.state_images->linear(),
+        {device, parameters, program.work, &program.state_images->linear(),
          program.replay_records ? &*program.replay_records : nullptr, program.io,
          program.prefill_hidden, program.prefill_chunk, program.proposal_head},
         prefill_view, {}, program.decoder->text_kv, nullptr, nullptr, 0, nullptr, nullptr, slot,

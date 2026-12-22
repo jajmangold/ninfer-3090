@@ -144,11 +144,70 @@ TextConfig glimmer_text(const Json& value, bool mtp) {
     return out;
 }
 
+// MiniCPM5-15B-A2.5B (tools/convert/minicpm5.py text_config): full attention every layer, the first
+// layers dense, the rest MoE with sigmoid+bias routing and an ungated shared expert.
+TextConfig minicpm5_text(const Json& value, bool mtp) {
+    require_members(
+        value,
+        {"architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers",
+         "max_position_embeddings", "tie_word_embeddings", "rms_norm_eps", "layer_types",
+         "num_attention_heads", "num_key_value_heads", "head_dim", "rope_parameters",
+         "intermediate_size", "moe_intermediate_size", "n_routed_experts", "num_experts_per_tok",
+         "n_shared_experts", "first_k_dense_replace", "routed_scaling_factor"},
+        {}, "MiniCPM5 text config");
+    if (mtp) { throw ArtifactError("MiniCPM5 has no MTP head"); }
+    TextConfig out;
+    out.architecture            = Architecture::MiniCPM5;
+    out.hidden_size             = dimension(value, "hidden_size");
+    out.vocab_size              = dimension(value, "vocab_size");
+    out.num_hidden_layers       = dimension(value, "num_hidden_layers");
+    out.max_position_embeddings = dimension(value, "max_position_embeddings");
+    out.rms_norm_eps            = positive_float(value, "rms_norm_eps");
+    if (value.at("tie_word_embeddings") != false) { throw ArtifactError("MiniCPM5 embeddings are untied"); }
+    const auto& layers = value.at("layer_types");
+    if (!layers.is_array() || layers.size() != out.num_hidden_layers) {
+        throw ArtifactError("layer_types must cover every text block");
+    }
+    for (const auto& layer : layers) {
+        if (layer != "full_attention") { throw ArtifactError("unknown MiniCPM5 layer_type"); }
+        out.layer_types.push_back(MixerKind::FullAttention);
+        out.compact_layer_indices.push_back(out.full_attention_layers++);
+    }
+    out.attention = attention(value);
+    if (out.attention->head_dim % 2) { throw ArtifactError("head dimension must be even"); }
+    out.rope_parameters = rope(value.at("rope_parameters"), out.attention->head_dim);
+    MiniCPM5Config minicpm5;
+    minicpm5.dense_intermediate_size = dimension(value, "intermediate_size");
+    minicpm5.first_k_dense_replace   = integer(value.at("first_k_dense_replace"),
+                                               "first_k_dense_replace", false);
+    if (minicpm5.first_k_dense_replace >= out.num_hidden_layers) {
+        throw ArtifactError("MiniCPM5 needs at least one sparse layer");
+    }
+    minicpm5.routed_scaling_factor = positive_float(value, "routed_scaling_factor");
+    if (dimension(value, "n_shared_experts") != 1) {
+        throw ArtifactError("MiniCPM5 carries exactly one shared expert");
+    }
+    MoeConfig moe{dimension(value, "n_routed_experts"), dimension(value, "num_experts_per_tok"),
+                  dimension(value, "moe_intermediate_size"),
+                  dimension(value, "moe_intermediate_size")};
+    if (moe.num_experts_per_tok > moe.num_experts) {
+        throw ArtifactError("selected experts exceed expert count");
+    }
+    out.ffn      = moe;
+    out.minicpm5 = minicpm5;
+    return out;
+}
+
 TextConfig text(const Json& value, bool mtp) {
     if (value.contains("architectures") && value.contains("model_type") &&
         resolve_architecture(architecture(value), artifact::require_id(value.at("model_type"), "model_type")) ==
             Architecture::Glimmer) {
         return glimmer_text(value, mtp);
+    }
+    if (value.contains("architectures") && value.contains("model_type") &&
+        resolve_architecture(architecture(value), artifact::require_id(value.at("model_type"), "model_type")) ==
+            Architecture::MiniCPM5) {
+        return minicpm5_text(value, mtp);
     }
     require_members(
         value,
@@ -260,14 +319,18 @@ VisionConfig vision(const Json& value) {
     return out;
 }
 
-DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
+DraftConfig draft(const Json& value, const TextConfig& target, SpeculativeBackend backend) {
+    const bool dflash2 = backend == SpeculativeBackend::DFlash2;
+    const bool dspark  = backend == SpeculativeBackend::DSpark;
     require_members(value,
                     {"architectures", "model_type", "intermediate_size", "num_attention_heads",
                      "num_key_value_heads", "head_dim", "num_hidden_layers",
                      "max_position_embeddings", "rms_norm_eps", "rope_parameters", "layer_types",
                      "dflash_config"},
                     {"sliding_window"}, "draft config");
-    if (architecture(value) != (dflash2 ? "DFlash2DraftModel" : "DFlashDraftModel") ||
+    const auto* expected = dspark ? "MiniCPM5DSparkDraftModel"
+                                  : (dflash2 ? "DFlash2DraftModel" : "DFlashDraftModel");
+    if (architecture(value) != expected ||
         value.at("model_type") != "qwen3") {
         throw ArtifactError("draft architecture/model_type mismatch");
     }
@@ -299,7 +362,20 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
         out.sliding_window = dimension(value, "sliding_window");
     }
     const auto& config = value.at("dflash_config");
-    if (dflash2) {
+    if (dspark) {
+        require_members(config, {"target_layer_ids", "mask_token_id", "markov_rank",
+                                 "own_head", "block_size"}, {}, "MiniCPM5 DSpark config");
+        out.dspark = DSparkConfig{dimension(config, "markov_rank"), dimension(config, "block_size"),
+                                  config.at("own_head").get<bool>()};
+        if (target.architecture != Architecture::MiniCPM5 || target.hidden_size != 2048 ||
+            target.vocab_size != 130560 || out.dspark->markov_rank != 256 ||
+            out.dspark->block_size != 7 || out.num_hidden_layers != 5 ||
+            out.intermediate_size != 8192 || out.attention.num_attention_heads != 32 ||
+            out.attention.num_key_value_heads != 2 || out.attention.head_dim != 128 ||
+            out.sliding_window) {
+            throw ArtifactError("unsupported MiniCPM5 DSpark geometry");
+        }
+    } else if (dflash2) {
         require_members(config,
                         {"target_layer_ids", "mask_token_id", "conv_kernel_size", "conv_group_size",
                          "selector_rank", "selector_top_k"},
@@ -320,6 +396,10 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
         out.target_layer_ids.push_back(index);
     }
     out.mask_token_id = integer(config.at("mask_token_id"), "mask token", false);
+    if (dspark && (out.target_layer_ids != std::vector<std::uint32_t>{1, 7, 13, 19, 25} ||
+                   out.mask_token_id != 5)) {
+        throw ArtifactError("invalid MiniCPM5 DSpark feature taps or mask");
+    }
     if (out.mask_token_id >= target.vocab_size) {
         throw ArtifactError("mask token exceeds target embedding rows");
     }
@@ -388,6 +468,14 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             }
             if (options.ranks > 1) { throw ArtifactError("Muse Glimmer runs on one device"); }
         }
+        if (out.text.architecture == Architecture::MiniCPM5) {
+            if (options.vision) { throw ArtifactError("MiniCPM5's vision tower is not supported"); }
+            if (options.speculative != SpeculativeBackend::None &&
+                options.speculative != SpeculativeBackend::DSpark) {
+                throw ArtifactError("MiniCPM5 supports DSpark speculation only");
+            }
+            if (options.ranks > 1) { throw ArtifactError("MiniCPM5 runs on one device"); }
+        }
         if (options.vision) { out.vision = vision(companion(directory, "vision").config); }
         if (out.mtp) {
             const auto& config = companion(directory, "mtp").config;
@@ -398,10 +486,9 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
                 throw ArtifactError("MTP architecture differs from target mathematics");
             }
         }
-        if (options.speculative == SpeculativeBackend::DFlash ||
-            options.speculative == SpeculativeBackend::DFlash2) {
+        if (options.masked_draft()) {
             out.draft = draft(companion(directory, options.speculative_component()).config,
-                              out.text, options.speculative == SpeculativeBackend::DFlash2);
+                              out.text, options.speculative);
         }
         return out;
     } catch (const std::exception& error) {
